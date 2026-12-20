@@ -855,8 +855,106 @@ public class Hook implements IXposedHookLoadPackage {
         } catch (Throwable t) { XposedBridge.log("onetfeat: nas P2P screen-off keepalive fail " + t); }
     }
 
+    // ===== ColorOS 14 Device Space compatibility for a ColorOS 17 phone host =====
+    // The host is reported through the legacy ONet bridge with deviceType=10 (PAD) and
+    // modelId of a tablet. Device Space then routes the card to the pad/PC cast panel, which
+    // is transparent for this mixed pair. Present it as a phone (8) before DeviceManagerService
+    // writes its Room row / notifies clients.
+    private static final Object DS_LOCK = new Object();
+    private static int dsLogs = 0;
+    private static void dsLog(String s) {
+        if (dsLogs++ < 40) XposedBridge.log("onetfeat-devspace: " + s);
+    }
+
+    private static void correctHostType(Object candidate, String where) {
+        if (!(candidate instanceof java.util.List)) return;
+        try {
+            for (Object d : (java.util.List<?>) candidate) {
+                if (d == null) continue;
+                Object id = XposedHelpers.callMethod(d, "getDeviceId");
+                if (!HOST_DVD.equals(id)) continue;
+                Object t = XposedHelpers.callMethod(d, "getDeviceType");
+                if (t instanceof Integer && ((Integer) t).intValue() != 8) {
+                    XposedHelpers.callMethod(d, "setDeviceType", 8);
+                    dsLog("host deviceType " + t + " -> 8 via " + where);
+                }
+            }
+        } catch (Throwable t) { dsLog("correctHostType fail " + t); }
+    }
+
+    // Drop only the two stale battery properties of the host. Other properties
+    // (share_network, isAutoConnect, etc.) and the real tablet record are untouched.
+    private static final String BATTERY_WHERE =
+            "device_id='" + HOST_DVD + "' AND property_id IN ('batteryLevel_1280_1','batteryCharging_1280_2')";
+    private void purgeHostBatteryCache() {
+        synchronized (DS_LOCK) {
+            try {
+                android.database.sqlite.SQLiteDatabase db = android.database.sqlite.SQLiteDatabase.openDatabase(
+                        "/data/user/0/com.oplus.linker/databases/synergy_db", null,
+                        android.database.sqlite.SQLiteDatabase.OPEN_READWRITE);
+                try {
+                    int n = db.delete("device_property", BATTERY_WHERE, null);
+                    // One-time migration for existing installs: Linker may be launched by
+                    // MyDevices without any new ONet update, so normalize the persisted type too.
+                    db.execSQL("UPDATE synergy_device SET device_type=8 WHERE device_id='" + HOST_DVD + "'");
+                    dsLog("purged stale host battery properties rows=" + n + ", normalized persisted host type to 8");
+                } finally { db.close(); }
+            } catch (Throwable t) { dsLog("purge battery cache fail " + t); }
+        }
+    }
+
+    private void hookDeviceSpaceFix(final LoadPackageParam lpparam) {
+        // Only the main Linker process owns DeviceManagerService and its Room database.
+        if (!"com.oplus.linker".equals(lpparam.processName)) return;
+        try {
+            final Class<?> binder = XposedHelpers.findClass(
+                    "com.oplus.linker.devicemanager.DeviceManagerService$binder$1", lpparam.classLoader);
+            for (final String name : new String[]{"updateDevice", "addDevice"}) {
+                try {
+                    XposedBridge.hookAllMethods(binder, name, new XC_MethodHook() {
+                        @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                            try {
+                                if (param.args != null && param.args.length > 0) {
+                                    correctHostType(param.args[0], name);
+                                }
+                            } catch (Throwable t) { dsLog("type hook fail " + t); }
+                        }
+                    });
+                } catch (Throwable t) { dsLog("hook " + name + " fail " + t); }
+            }
+            // If any producer still sends the legacy battery properties for the host,
+            // strip them before DeviceManagerService inserts them into Room.
+            try {
+                XposedBridge.hookAllMethods(binder, "insertSynergyProperties", new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                        try {
+                            if (param.args == null || param.args.length == 0 || !(param.args[0] instanceof java.util.List)) return;
+                            java.util.Iterator<?> it = ((java.util.List<?>) param.args[0]).iterator();
+                            while (it.hasNext()) {
+                                Object p = it.next();
+                                if (p == null) continue;
+                                Object id = XposedHelpers.callMethod(p, "getPropertyId");
+                                Object dev = XposedHelpers.callMethod(p, "getDeviceId");
+                                if (HOST_DVD.equals(dev) && ("batteryLevel_1280_1".equals(id) || "batteryCharging_1280_2".equals(id))) {
+                                    it.remove();
+                                    dsLog("blocked stale battery property " + id);
+                                }
+                            }
+                        } catch (Throwable t) { dsLog("property filter fail " + t); }
+                    }
+                });
+            } catch (Throwable t) { dsLog("hook insertSynergyProperties fail " + t); }
+            dsLog("DeviceManagerService compatibility hooks installed");
+            purgeHostBatteryCache();
+        } catch (Throwable t) { dsLog("hook setup fail " + t); }
+    }
+
     @Override
     public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
+        if ("com.oplus.linker".equals(lpparam.packageName)) {
+            hookDeviceSpaceFix(lpparam);
+            return;
+        }
         if ("com.oplus.subsys".equals(lpparam.packageName)) {
             hookSubsys(lpparam);
             return;

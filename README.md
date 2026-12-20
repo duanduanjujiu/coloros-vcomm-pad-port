@@ -30,6 +30,11 @@ ONet 平板角色）移植到一台已 Root 的 ColorOS 14 手机上的非官方
 - BT 回退路径兼容：Find N 的系统框架没有 `IOplusNetworkCmdService.createTunDev`，平板版 NAS
   在息屏/省电回退到 `bt-vnet` 通道时会崩溃。LSPosed 模块现在会拦截 BT 通道切换并保持已建立的
   Wi-Fi P2P 通道（含息屏保活），息屏不再导致 `com.oplus.nas` 崩溃或连接丢失。
+- 设备空间兼容（部分）：修正主机在旧 ONet/Linker 中被误报为平板的问题，让 MyDevices 将一加 13
+  识别为手机；清除并拦截主机遗留的 82%/充电中缓存，避免显示错误电量。ColorOS 17 的实时电量
+  只通过新 PTC 数据总线发给 PTC 平板，本移植端无法接收，因此直接隐藏电量；完整的官方手机
+  详情页依赖 Find N 上没有的 `com.oplus.padconnect`，目前不能打开。详见
+  [docs/device-space-battery-reverse.md](docs/device-space-battery-reverse.md)。
 
 ## 一次性配置
 
@@ -144,6 +149,11 @@ dumpsys connectivity | grep 'MOBILE\[NR\]'   # 应包含 CONNECTED 与 VALIDATED
 - 不要通过 `svc wifi disable` 关闭被改造端 Wi-Fi（会停掉 P2P/OAF 通道）。
 - 调试时若打开 `persist.sys.assert.panic=true` 可能会触发系统「反馈工具箱」自动抓日志，
   调试完请恢复为 `false`。
+- **设备空间电量与详情**：C17 主机官方电量同步走 PTC `DataBusPublisher`，C14 的旧 ONet DBS
+  收不到，故采用“隐藏电量”而不是伪造读数。点击手机卡片所需的 `com.oplus.padconnect` 未包含在
+  本项目；仓库也不分发任何厂商 APK，需从自己的 C14 平板固件提取并自行评估兼容性。
+- 原生 DFS 文件跨设备访问尝试因 C17 服务端依赖 PTC CoreService 而失败，未把失败实验代码并入
+  发布模块；记录见 [docs/dfs-port-attempt.md](docs/dfs-port-attempt.md)。
 
 ## 仓库结构
 
@@ -154,6 +164,9 @@ coloros-vcomm-pad-port/
 │  ├─ architecture.md       # 整体架构、状态机、hook 清单与踩坑记录
 │  ├─ auto-connect.md       # 免手动连接：DBR -607 根因、重试修复与验证记录
 │  ├─ bt-fallback.md        # BT(bt-vnet) 回退崩溃：createTunDev 缺失、兼容降级与验证记录
+│  ├─ device-space-battery-reverse.md # 设备空间：C17 电量 PTC-only 逆向、隐藏电量与详情缺组件
+│  ├─ dfs-port-attempt.md   # 原生 DFS 移植失败记录：PTC CoreService 阻断
+│  ├─ file-access-feasibility.md # 文件跨设备访问路线可行性评估
 │  └─ hybrid-jars.md        # 混合 bootclasspath / service jar 的构建方法
 ├─ lsposed-module/          # LSPosed 模块源码与构建脚本
 └─ magisk-module/           # Magisk 模块脚本（模块资源需自行准备）
