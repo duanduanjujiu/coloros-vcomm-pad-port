@@ -1,0 +1,796 @@
+package com.mcode.onetfeat;
+
+import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
+import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
+
+public class Hook implements IXposedHookLoadPackage {
+    private static long lastListLog = 0L;
+
+    // ===== Device IDs: fill in with your own devices' ONet DVDs before building =====
+    // Master phone (inserts SIM, provides communication sharing) ONet DVD (12 hex chars).
+    private static final String HOST_DVD = "REPLACE_WITH_HOST_DVD";
+    // Last 4 chars of HOST_DVD (used for endsWith checks).
+    private static final String HOST_DVD_SUFFIX = "HOST";
+    // Real tablet ONet DVD (or marker substring) to deny so this phone never connects to it.
+    private static final String TABLET_DVD_SUFFIX = "TABL";
+    private static final String TABLET_DVD_MARKER = "REPLACE_WITH_TABLET_MARKER";
+
+    private void hookAccessory(LoadPackageParam lpparam) {
+        XposedBridge.log("onetfeat: loaded in " + lpparam.packageName + " proc=" + lpparam.processName);
+        try {
+            Class<?> gfc = XposedHelpers.findClass("com.heytap.accessory.platform.GenericServiceNative$GenericFwConnection", lpparam.classLoader);
+            XposedBridge.hookAllMethods(gfc, "getLocalDeviceType", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Object b = param.getResult();
+                    if (b != null) {
+                        try {
+                            int cur = XposedHelpers.callMethod(b, "getInt", "extra_local_device_type") instanceof Integer ? (Integer) XposedHelpers.callMethod(b, "getInt", "extra_local_device_type") : -1;
+                            XposedBridge.log("onetfeat: acc getLocalDeviceType was " + cur + " -> 10");
+                            XposedHelpers.callMethod(b, "putInt", "extra_local_device_type", 10);
+                        } catch (Throwable e) {
+                            XposedBridge.log("onetfeat: acc bundle patch fail " + e);
+                        }
+                    }
+                }
+            });
+            XposedBridge.log("onetfeat: acc GenericFwConnection hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log("onetfeat: acc GenericFwConnection hook failed: " + t);
+        }
+        try {
+            Class<?> bd = XposedHelpers.findClass("ba.d", lpparam.classLoader);
+            XposedBridge.hookAllMethods(bd, "d", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Object r = param.getResult();
+                    if (r instanceof Byte && ((Byte) r) != 10) {
+                        XposedBridge.log("onetfeat: ba.d.d was " + r + " -> 10");
+                        param.setResult((byte) 10);
+                    }
+                }
+            });
+            XposedBridge.log("onetfeat: acc ba.d.d hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log("onetfeat: acc ba.d.d hook failed: " + t);
+        }
+    }
+
+    private static java.util.Set<Class<?>> phoneImplHooked = new java.util.HashSet<Class<?>>();
+    private static volatile boolean cellThrottleHooked = false;
+    private static volatile boolean cellWatchInstalled = false;
+    private static final long[] cellLastSend = new long[8];
+
+    private interface ClassHook { void onClass(Class<?> c); }
+
+    private static void watchLoadClass(final String targetName, final ClassHook cb) {
+        try {
+            Class<?> clc = XposedHelpers.findClass("java.lang.ClassLoader", null);
+            XposedBridge.hookAllMethods(clc, "loadClass", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        if (param.args.length < 1) return;
+                        if (!targetName.equals(param.args[0])) return;
+                        Object r = param.getResult();
+                        if (r instanceof Class) {
+                            XposedBridge.log("onetfeat: loadClass observed " + targetName + " cl=" + ((Class<?>) r).getClassLoader());
+                            cb.onClass((Class<?>) r);
+                        }
+                    } catch (Throwable t) { }
+                }
+            });
+            XposedBridge.log("onetfeat: loadClass watcher installed for " + targetName);
+        } catch (Throwable t) {
+            XposedBridge.log("onetfeat: loadClass watcher fail " + targetName + " " + t);
+        }
+    }
+
+    private static void hookCellThrottleClass(Class<?> vs) {
+        if (cellThrottleHooked || vs == null) return;
+        cellThrottleHooked = true;
+        try {
+            XposedBridge.hookAllMethods(vs, "sendCellInfoList", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        int phoneId = (Integer) param.args[0];
+                        int idx = (phoneId >= 0 && phoneId < cellLastSend.length) ? phoneId : 0;
+                        long now = System.currentTimeMillis();
+                        if (now - cellLastSend[idx] < 2000L) {
+                            param.setResult(null);
+                        } else {
+                            cellLastSend[idx] = now;
+                        }
+                    } catch (Throwable t) { }
+                }
+            });
+            XposedBridge.log("onetfeat: cellinfo throttle hook installed cl=" + vs.getClassLoader());
+        } catch (Throwable t) {
+            cellThrottleHooked = false;
+            XposedBridge.log("onetfeat: cellinfo throttle hook err " + t);
+        }
+    }
+
+    private void hookPhoneRilImpl(final Class<?> ic) {
+        synchronized (phoneImplHooked) {
+            if (phoneImplHooked.contains(ic)) return;
+            phoneImplHooked.add(ic);
+        }
+        XposedBridge.log("onetfeat: hooking OplusRilImpl class " + ic.getName() + " cl=" + ic.getClassLoader());
+        try {
+            XposedBridge.hookAllMethods(ic, "setVirtualRadio", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    XposedBridge.log("onetfeat: setVirtualRadio in radio=" + param.args[0]);
+                }
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Object out = param.getResult();
+                    XposedBridge.log("onetfeat: setVirtualRadio out=" + out + " same=" + (out == param.args[0]));
+                }
+            });
+            XposedBridge.hookAllMethods(ic, "setVirtualServiceProxy", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    Object proxy = param.args[0];
+                    String emp = "?";
+                    try { emp = String.valueOf(XposedHelpers.callMethod(proxy, "isEmpty")); } catch (Throwable t) {}
+                    XposedBridge.log("onetfeat: setVirtualServiceProxy type=" + param.args[1] + " proxy=" + proxy + " isEmpty=" + emp);
+                }
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Object proxy = param.args[0];
+                    String emp = "?";
+                    try { emp = String.valueOf(XposedHelpers.callMethod(proxy, "isEmpty")); } catch (Throwable t) {}
+                    XposedBridge.log("onetfeat: setVirtualServiceProxy after type=" + param.args[1] + " isEmpty=" + emp);
+                    try {
+                        Object impl = param.thisObject;
+                        java.lang.reflect.Field fp = impl.getClass().getDeclaredField("mPhoneId");
+                        fp.setAccessible(true);
+                        int phoneId = fp.getInt(impl);
+                        String name = "vircommslot" + (phoneId + 1);
+                        Class<?> ir = XposedHelpers.findClass("android.hardware.radio.V1_5.IRadio", impl.getClass().getClassLoader());
+                        Object vir = ir.getMethod("getService", String.class, boolean.class).invoke(null, name, false);
+                        if (vir != null && proxy != null) {
+                            Class<?> rilCls = XposedHelpers.findClass("com.android.internal.telephony.RIL", impl.getClass().getClassLoader());
+                            Object v15 = XposedHelpers.getStaticObjectField(rilCls, "RADIO_HAL_VERSION_1_5");
+                            XposedHelpers.callMethod(proxy, "setHidl", v15, vir);
+                            XposedBridge.log("onetfeat: forced virtual proxy type=" + param.args[1] + " phoneId=" + phoneId + " svc=" + name + " isEmpty=" + XposedHelpers.callMethod(proxy, "isEmpty") + " vir=" + vir);
+                        } else if (proxy != null) {
+                            XposedHelpers.callMethod(proxy, "clear");
+                            XposedBridge.log("onetfeat: no virtual svc " + name + " type=" + param.args[1] + " -> cleared real proxy isEmpty=" + XposedHelpers.callMethod(proxy, "isEmpty"));
+                        } else {
+                            XposedBridge.log("onetfeat: force virtual proxy null proxy type=" + param.args[1] + " vir=" + vir);
+                        }
+                    } catch (Throwable t) {
+                        XposedBridge.log("onetfeat: force virtual proxy err " + t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            XposedBridge.log("onetfeat: hook OplusRilImpl dynamic fail " + t);
+        }
+    }
+
+    private void hookPhone(LoadPackageParam lpparam) {
+        XposedBridge.log("onetfeat: loaded in " + lpparam.packageName + " proc=" + lpparam.processName);
+        try {
+            Class<?> implCls = XposedHelpers.findClass("com.oplus.internal.telephony.OplusRilImpl", lpparam.classLoader);
+            hookPhoneRilImpl(implCls);
+            XposedBridge.log("onetfeat: early OplusRilImpl hook ok");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: early OplusRilImpl hook fail " + t); }
+        try {
+            Class<?> otf = XposedHelpers.findClass("com.android.internal.telephony.OplusTelephonyFactory", lpparam.classLoader);
+            XC_MethodHook facHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Object res = param.getResult();
+                    if (res != null && "com.oplus.internal.telephony.OplusRilImpl".equals(res.getClass().getName())) {
+                        hookPhoneRilImpl(res.getClass());
+                    }
+                }
+            };
+            XposedBridge.hookAllMethods(otf, "getFeature", facHook);
+            XposedBridge.hookAllMethods(otf, "getFeatureFromCache", facHook);
+            XposedBridge.log("onetfeat: OplusTelephonyFactory hook installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: OplusTelephonyFactory hook fail " + t); }
+        try {
+            Class<?> ps = XposedHelpers.findClass("com.android.internal.telephony.data.PhoneSwitcher", lpparam.classLoader);
+            XposedBridge.hookAllMethods(ps, "onEvaluate", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        Object self = param.thisObject;
+                        java.lang.reflect.Field f = self.getClass().getDeclaredField("mIsSubInfoReady");
+                        f.setAccessible(true);
+                        if (!f.getBoolean(self)) {
+                            f.setBoolean(self, true);
+                            XposedBridge.log("onetfeat: forced PhoneSwitcher.mIsSubInfoReady=true");
+                        }
+                    } catch (Throwable t) {
+                        XposedBridge.log("onetfeat: force subinfo fail " + t);
+                    }
+                }
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    XposedBridge.log("onetfeat: PhoneSwitcher.onEvaluate res=" + param.getResult() + " args=" + java.util.Arrays.toString(param.args));
+                }
+            });
+            XposedBridge.log("onetfeat: PhoneSwitcher hook installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: PhoneSwitcher hook fail " + t); }
+        if (!cellWatchInstalled) {
+            cellWatchInstalled = true;
+            watchLoadClass("com.oplus.virtualcomm.OplusVmServiceStateOberser", new ClassHook() {
+                public void onClass(Class<?> c) { hookCellThrottleClass(c); }
+            });
+        }
+        try {
+            Class<?> r = XposedHelpers.findClass("com.android.internal.telephony.RIL", lpparam.classLoader);
+            XposedBridge.hookAllMethods(r, "getRadioProxy", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        Object rilObj = param.thisObject;
+                        java.lang.reflect.Field f = rilObj.getClass().getDeclaredField("mOplusRILImpl");
+                        f.setAccessible(true);
+                        Object impl = f.get(rilObj);
+                        if (impl != null) {
+                            hookPhoneRilImpl(impl.getClass());
+                            try {
+                                java.lang.reflect.Field fv = impl.getClass().getDeclaredField("mIsVirtualcommDevice");
+                                fv.setAccessible(true);
+                                java.lang.reflect.Field fr = impl.getClass().getDeclaredField("mVirRadio");
+                                fr.setAccessible(true);
+                                java.lang.reflect.Field fo = impl.getClass().getDeclaredField("mRadioVersion");
+                                fo.setAccessible(true);
+                                java.lang.reflect.Field frs = impl.getClass().getDeclaredField("mRadioResponse");
+                                frs.setAccessible(true);
+                                java.lang.reflect.Field fis = impl.getClass().getDeclaredField("mRadioIndication");
+                                fis.setAccessible(true);
+                                XposedBridge.log("onetfeat: RIL proxy=" + param.getResult() + " virtDev=" + fv.get(impl) + " mVirRadio=" + fr.get(impl) + " mRadioVersion=" + fo.get(impl) + " respSet=" + (frs.get(impl) != null) + " indSet=" + (fis.get(impl) != null));
+                            } catch (Throwable t) {
+                                XposedBridge.log("onetfeat: read impl fields fail " + t);
+                            }
+                        }
+                    } catch (Throwable t) {
+                        XposedBridge.log("onetfeat: getRadioProxy inspect fail " + t);
+                    }
+                }
+            });
+            XposedBridge.log("onetfeat: RIL hooks installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: RIL hook fail " + t); }
+    }
+
+    private void hookNas(LoadPackageParam lpparam) {
+        XposedBridge.log("onetfeat: loaded in " + lpparam.packageName + " proc=" + lpparam.processName);
+        try {
+            Class<?> pc = XposedHelpers.findClass("com.oplus.dmtp.client.DmtpProviderClient", lpparam.classLoader);
+            XposedBridge.hookAllMethods(pc, "setProviderUrl", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    XposedBridge.log("onetfeat: nas blocked " + param.method);
+                    param.setResult(null);
+                }
+            });
+            XposedBridge.log("onetfeat: nas DmtpProviderClient.setProviderUrl hooks installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: nas provider hook fail " + t); }
+        try {
+            Class<?> dc = XposedHelpers.findClass("com.oplus.dmtp.client.DmtpClient", lpparam.classLoader);
+            XposedBridge.hookAllMethods(dc, "openSession", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.args.length >= 4 && param.args[0] instanceof Integer && ((Integer) param.args[0]).intValue() == 2) {
+                        XposedBridge.log("onetfeat: nas blocked openSession strategy=2 topic=" + param.args[1] + " business=" + param.args[2]);
+                        param.setResult(-1);
+                    }
+                }
+            });
+            XposedBridge.log("onetfeat: nas DmtpClient.openSession guard installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: nas openSession hook fail " + t); }
+    }
+
+    private static int dcpDropLog = 0;
+    private static volatile boolean dcpDropHooked = false;
+
+    private static void hookDcpDropClass(final Class<?> sc) {
+        if (dcpDropHooked || sc == null) return;
+        dcpDropHooked = true;
+        try {
+            XposedBridge.hookAllMethods(sc, "v", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        Object pkg = param.args[0];
+                        if (pkg == null) return;
+                        Object mid = XposedHelpers.callMethod(pkg, "getMsgId");
+                        int msgId = mid instanceof Short ? ((Short) mid).intValue() : (mid instanceof Integer ? ((Integer) mid).intValue() : -1);
+                        if (msgId == 21) {
+                            param.setResult(null);
+                            if (dcpDropLog < 3) {
+                                dcpDropLog++;
+                                XposedBridge.log("onetfeat: subsys dropped DCP msg21 #" + dcpDropLog);
+                            }
+                        }
+                    } catch (Throwable t) { }
+                }
+            });
+            XposedBridge.log("onetfeat: subsys DCP msg21 drop hook installed cl=" + sc.getClassLoader());
+        } catch (Throwable t) {
+            dcpDropHooked = false;
+            XposedBridge.log("onetfeat: subsys dcp drop hook fail " + t);
+        }
+    }
+
+    private static int diagCnt = 0;
+    private void hookSubsysSend(final LoadPackageParam lpparam) {
+        try {
+            final Class<?> cc = XposedHelpers.findClass("com.oplus.virtualcomm.VirtualCommChannelConsumer", lpparam.classLoader);
+            XposedBridge.hookAllMethods(cc, "sendData", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    XposedBridge.log("onetfeat: cc.sendData enter len=" + (param.args[0] == null ? -1 : ((byte[]) param.args[0]).length) + " z=" + param.args[1]);
+                }
+                @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    XposedBridge.log("onetfeat: cc.sendData exit throw=" + param.getThrowable());
+                }
+            });
+            XposedBridge.log("onetfeat: diag cc hook installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: diag cc hook fail " + t); }
+        try {
+            final Class<?> bs = XposedHelpers.findClass("com.heytap.accessory.BaseSocket", lpparam.classLoader);
+            XposedBridge.hookAllMethods(bs, "sendData", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    if (diagCnt++ > 400) return;
+                    StringBuilder sb = new StringBuilder("onetfeat: bs.sendData enter");
+                    for (int i = 0; i < param.args.length; i++) {
+                        Object a = param.args[i];
+                        if (a instanceof byte[]) sb.append(" a").append(i).append("=byte[").append(((byte[]) a).length).append("]");
+                        else sb.append(" a").append(i).append("=").append(a);
+                    }
+                    XposedBridge.log(sb.toString());
+                }
+                @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.getThrowable() != null) XposedBridge.log("onetfeat: bs.sendData throw=" + param.getThrowable());
+                }
+            });
+            XposedBridge.hookAllMethods(bs, "send", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    if (diagCnt++ > 400) return;
+                    XposedBridge.log("onetfeat: bs.send enter ch=" + param.args[0] + " len=" + (param.args[1] instanceof byte[] ? ((byte[]) param.args[1]).length : -2));
+                }
+            });
+            XposedBridge.log("onetfeat: diag bs hook installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: diag bs hook fail " + t); }
+        try {
+            final Class<?> ba = XposedHelpers.findClass("com.heytap.accessory.BaseAdapter", lpparam.classLoader);
+            XposedBridge.hookAllMethods(ba, "send", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    if (diagCnt++ > 400) return;
+                    XposedBridge.log("onetfeat: ba.send ret=" + param.getResult() + " throw=" + param.getThrowable());
+                }
+            });
+            XposedBridge.log("onetfeat: diag ba hook installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: diag ba hook fail " + t); }
+    }
+
+    private static int dvLog = 0;
+    private static int scmDenyLog = 0;
+    private void hookSubsysOnetDev(final LoadPackageParam lpparam) {
+        try {
+            final Class<?> od = XposedHelpers.findClass("com.oplus.onet.device.ONetDevice", lpparam.classLoader);
+            XposedBridge.hookAllMethods(od, "getDvdStr", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Object r = param.getResult();
+                    if (r == null || ((String) r).length() == 0) {
+                        param.setResult(HOST_DVD);
+                        if (dvLog++ < 20) XposedBridge.log("onetfeat: ONetDevice.getDvdStr patched -> " + HOST_DVD);
+                    }
+                }
+            });
+            XposedBridge.log("onetfeat: subsys ONetDevice.getDvdStr hook installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: subsys ONetDevice hook fail " + t); }
+    }
+
+    private static int provBlockLog = 0;
+    private static void hookOne(final Class<?> cls, String name, final XC_MethodHook hook) {
+        try { XposedBridge.hookAllMethods(cls, name, hook); } catch (Throwable ignore) {}
+    }
+    private void hookSubsysDisableProvider(final LoadPackageParam lpparam) {
+        try {
+            final Class<?> pc = XposedHelpers.findClass("com.oplus.virtualcomm.VirtualCommChannelProvider", lpparam.classLoader);
+            hookOne(pc, "onServiceConnectionRequested", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    param.setResult(null);
+                    if (provBlockLog++ < 16) XposedBridge.log("onetfeat: provider onServiceConnectionRequested blocked");
+                }
+            });
+            hookOne(pc, "getCallBack", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    param.setResult(null);
+                }
+            });
+            hookOne(pc, "notifyChannelConnect", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    param.setResult(null);
+                }
+            });
+            XposedBridge.log("onetfeat: subsys provider disabled hooks installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: provider disable hook fail " + t); }
+    }
+
+    private void hookSubsysFindPeerLoop(final LoadPackageParam lpparam) {
+        try {
+            Thread t = new Thread(new Runnable() {
+                public void run() {
+                    int ok = 0;
+                    for (;;) {
+                        try { Thread.sleep(4000L); } catch (Throwable ignore) {}
+                        try {
+                            Class<?> vcm = lpparam.classLoader.loadClass("com.oplus.virtualcomm.common.VirtualCommManager");
+                            Object inst = vcm.getMethod("getInstance").invoke(null);
+                            if (inst == null) continue;
+                            inst.getClass().getMethod("requestFindPeer").invoke(inst);
+                            if (ok++ < 3) XposedBridge.log("onetfeat: findPeer triggered #" + ok);
+                        } catch (Throwable ignore) {}
+                    }
+                }
+            }, "onetfeat-findpeer");
+            t.setDaemon(true);
+            t.start();
+            XposedBridge.log("onetfeat: subsys findPeer loop started");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: findPeer loop fail " + t); }
+    }
+
+    private static volatile boolean allowFilterHooked = false;
+    private static int allowLogCnt = 0;
+    private static int y0Log = 0;
+    private static int d1Log = 0;
+    private void hookAllowFilterOn(final Class<?> p) {
+        if (p == null || allowFilterHooked) return;
+        allowFilterHooked = true;
+        try {
+            XposedBridge.hookAllMethods(p, "m0", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof String)) return;
+                        String dev = (String) param.args[0];
+                        boolean allow = dev != null && (dev.endsWith(HOST_DVD_SUFFIX) || dev.equals(HOST_DVD));
+                        if (!allow) {
+                            if (allowLogCnt++ < 12) XposedBridge.log("onetfeat: allowConnect filter deny dev=" + dev);
+                            param.setResult(Boolean.FALSE);
+                        } else if (allowLogCnt++ < 4) {
+                            XposedBridge.log("onetfeat: allowConnect filter allow dev=" + dev);
+                        }
+                    } catch (Throwable ignore) {}
+                }
+            });
+            XposedBridge.hookAllMethods(p, "d1", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        Object dev = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                        if (dev == null) return;
+                        Object dvd = XposedHelpers.callMethod(dev, "getDvdStr");
+                        String s = (dvd instanceof String) ? (String) dvd : "";
+                        if (s.endsWith(HOST_DVD_SUFFIX) || s.equals(HOST_DVD)) {
+                            param.setResult(Boolean.TRUE);
+                            if (d1Log++ < 8) XposedBridge.log("onetfeat: d1 force allow host dvd=" + s);
+                        } else if (s.endsWith(TABLET_DVD_SUFFIX) || s.contains(TABLET_DVD_MARKER)) {
+                            param.setResult(Boolean.FALSE);
+                            if (d1Log++ < 8) XposedBridge.log("onetfeat: d1 force deny tablet dvd=" + s);
+                        }
+                    } catch (Throwable ignore) {}
+                }
+            });
+            XposedBridge.hookAllMethods(p, "Y0", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        Object lst = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                        StringBuilder sb = new StringBuilder("onetfeat: Y0 list=");
+                        if (lst instanceof java.util.List) {
+                            java.util.List l = (java.util.List) lst;
+                            sb.append(l.size()).append(" [");
+                            for (int i = 0; i < l.size() && i < 6; i++) {
+                                Object t = l.get(i);
+                                Object dev = null;
+                                try { dev = XposedHelpers.callMethod(t, "a"); } catch (Throwable ignore) {}
+                                sb.append(dev).append("; ");
+                            }
+                            sb.append("]");
+                        } else sb.append(String.valueOf(lst));
+                        if (y0Log++ < 10) XposedBridge.log(sb.toString());
+                    } catch (Throwable t) { XposedBridge.log("onetfeat: Y0 diag fail " + t); }
+                }
+            });
+            XposedBridge.hookAllMethods(p, "G0", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        Object tr = param.args[0];
+                        if (tr == null) return;
+                        Object pid = XposedHelpers.callMethod(tr, "getPeerDeviceId");
+                        java.lang.reflect.Field of = p.getDeclaredField("o");
+                        of.setAccessible(true);
+                        Object mapObj = of.get(param.thisObject);
+                        StringBuilder sb = new StringBuilder("onetfeat: G0 peerId=" + pid + " map=");
+                        if (mapObj instanceof java.util.Map) {
+                            java.util.Map m = (java.util.Map) mapObj;
+                            sb.append(m.size()).append(" [");
+                            for (Object k : m.keySet()) {
+                                Object e = m.get(k);
+                                Object u = null;
+                                try { u = XposedHelpers.callMethod(e, "U"); } catch (Throwable ignore) {}
+                                sb.append("key=").append(k).append("|E.U=").append(u).append("|E=").append(e).append("; ");
+                            }
+                            sb.append("]");
+                        }
+                        XposedBridge.log(sb.toString());
+                    } catch (Throwable t) { XposedBridge.log("onetfeat: G0 diag fail " + t); }
+                }
+            });
+            XposedBridge.log("onetfeat: allowConnect filter installed on " + p + " cl=" + p.getClassLoader());
+        } catch (Throwable t) { XposedBridge.log("onetfeat: allowConnect hook fail " + t); }
+    }
+    private void hookSubsysAllowConnect(final LoadPackageParam lpparam) {
+        try {
+            final Class<?> loader = XposedHelpers.findClass("com.oplus.virtualcomm.VirtualCommServiceLoader", lpparam.classLoader);
+            XposedBridge.hookAllMethods(loader, "onLoad", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        Object svc = loader.getMethod("getService").invoke(null);
+                        if (svc != null) {
+                            ClassLoader pcl = svc.getClass().getClassLoader();
+                            hookAllowFilterOn(pcl.loadClass("com.oplus.virtualcomm2.distributedcomm.p"));
+                        }
+                    } catch (Throwable t) { XposedBridge.log("onetfeat: allowConnect post-onLoad fail " + t); }
+                }
+            });
+            XposedBridge.log("onetfeat: loader onLoad hook installed for allowConnect");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: loader hook fail " + t); }
+        watchLoadClass("com.oplus.virtualcomm2.distributedcomm.p", new ClassHook() {
+            public void onClass(Class<?> c) { hookAllowFilterOn(c); }
+        });
+    }
+
+    private void hookSubsys(LoadPackageParam lpparam) {
+        XposedBridge.log("onetfeat: loaded in " + lpparam.packageName + " proc=" + lpparam.processName);
+        hookSubsysDisableProvider(lpparam);
+        hookSubsysAllowConnect(lpparam);
+        hookSubsysFindPeerLoop(lpparam);
+        hookSubsysSend(lpparam);
+        hookSubsysOnetDev(lpparam);
+        try {
+            Class<?> sc = XposedHelpers.findClass("com.oplus.virtualcomm2.distributedcomm.s", lpparam.classLoader);
+            hookDcpDropClass(sc);
+        } catch (Throwable notyet) { }
+        watchLoadClass("com.oplus.virtualcomm2.distributedcomm.s", new ClassHook() {
+            public void onClass(Class<?> c) { hookDcpDropClass(c); }
+        });
+    }
+
+    private static volatile boolean nas56Hooked = false;
+    private static int nasSlotLog = 0;
+    private void hookNasCtrlChannel(final LoadPackageParam lpparam) {
+        XposedBridge.log("onetfeat: loaded in " + lpparam.packageName + " proc=" + lpparam.processName);
+        try {
+            final Class<?> sl = XposedHelpers.findClass("com.oplus.nas.data.virtualdata.slave.DmtpClientSlave", lpparam.classLoader);
+            XposedBridge.hookAllMethods(sl, "b", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        if (param.args == null || param.args.length < 1 || param.args[0] == null) return;
+                        Object wrap = param.args[0];
+                        int id = -1;
+                        try {
+                            java.lang.reflect.Field mf = wrap.getClass().getDeclaredField("msgId");
+                            mf.setAccessible(true);
+                            id = mf.getInt(wrap);
+                        } catch (Throwable ignore) {}
+                        if (id == 56) {
+                            Object ret = XposedHelpers.callMethod(param.thisObject, "g", wrap, new byte[0]);
+                            if (!nas56Hooked) {
+                                nas56Hooked = true;
+                                XposedBridge.log("onetfeat: NAS replied CtrlChannelEnable(56) ret=" + ret);
+                            }
+                        } else if (id == 57) {
+                            if (!nas56Hooked) {
+                                nas56Hooked = true;
+                                XposedBridge.log("onetfeat: NAS saw VerCode(57)");
+                            }
+                        }
+                    } catch (Throwable t) { XposedBridge.log("onetfeat: NAS msg56 hook err " + t); }
+                }
+            });
+            XposedBridge.log("onetfeat: hookNasCtrlChannel installed cl=" + sl.getClassLoader());
+        } catch (Throwable t) { XposedBridge.log("onetfeat: hookNasCtrlChannel fail " + t); }
+        try {
+            final Class<?> niu = XposedHelpers.findClass("com.oplus.nas.data.virtualdata.proto.OplusDataShareMsg$MasterSlaveNetworkInfoUpdate", lpparam.classLoader);
+            XposedBridge.hookAllMethods(niu, "getSlotId", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Object r = param.getResult();
+                    if (r instanceof Integer && ((Integer) r) != 1) {
+                        if (nasSlotLog++ < 30) XposedBridge.log("onetfeat: NetworkInfoUpdate.slotId " + r + " -> 1");
+                        param.setResult(1);
+                    }
+                }
+            });
+            XposedBridge.log("onetfeat: nas NetworkInfoUpdate slot hook installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: nas slot hook fail " + t); }
+    }
+
+    @Override
+    public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
+        if ("com.oplus.subsys".equals(lpparam.packageName)) {
+            hookSubsys(lpparam);
+            return;
+        }
+        if ("com.heytap.accessory".equals(lpparam.packageName)) {
+            hookAccessory(lpparam);
+            return;
+        }
+        if ("com.android.phone".equals(lpparam.packageName)) {
+            hookPhone(lpparam);
+            return;
+        }
+        if ("com.oplus.nas".equals(lpparam.packageName)) {
+            hookNasCtrlChannel(lpparam);
+            return;
+        }
+        if (!"com.oplus.onet".equals(lpparam.packageName)) {
+            return;
+        }
+        XposedBridge.log("onetfeat: loaded in " + lpparam.packageName + " proc=" + lpparam.processName);
+        try {
+            Class<?> c = XposedHelpers.findClass("com.oplus.content.OplusFeatureConfigManager", lpparam.classLoader);
+            XposedBridge.hookAllMethods(c, "hasFeature", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.args != null && param.args.length >= 1 && param.args[0] instanceof String) {
+                        String f = (String) param.args[0];
+                        if ("oplus.hardware.type.tablet".equals(f) || "oplus.software.padconnect.support".equals(f)) {
+                            param.setResult(Boolean.TRUE);
+                        }
+                    }
+                }
+            });
+            XposedBridge.log("onetfeat: feature hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log("onetfeat: feature hook failed: " + t);
+        }
+        try {
+            Class<?> scm = XposedHelpers.findClass("com.oplus.onet.senseless.SenselessConnectionManager", lpparam.classLoader);
+            XposedBridge.hookAllMethods(scm, "e", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        Object dev = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                        if (dev != null) {
+                            Object dvd = XposedHelpers.callMethod(dev, "getDvdStr");
+                            if (dvd instanceof String) {
+                                String s = (String) dvd;
+                                if (s.endsWith(TABLET_DVD_SUFFIX) || s.contains(TABLET_DVD_MARKER)) {
+                                    param.setResult(Boolean.FALSE);
+                                    if (scmDenyLog++ < 12) XposedBridge.log("onetfeat: SCM.e deny tablet dvd=" + s);
+                                    return;
+                                }
+                            }
+                        }
+                    } catch (Throwable ignore) {}
+                    boolean dump = false;
+                    synchronized (Hook.class) {
+                        long now = System.currentTimeMillis();
+                        if (now - lastListLog > 15000L) {
+                            lastListLog = now;
+                            dump = true;
+                        }
+                    }
+                    if (dump) {
+                        try {
+                            Class<?> fb = XposedHelpers.findClass("com.oplus.sdp.i9.f$b", lpparam.classLoader);
+                            Object inst = XposedHelpers.getStaticObjectField(fb, "a");
+                            Object lst = XposedHelpers.callMethod(inst, "y");
+                            XposedBridge.log("onetfeat: connectedList=" + lst);
+                        } catch (Throwable t) {
+                            XposedBridge.log("onetfeat: connectedList dump fail " + t);
+                        }
+                    }
+                }
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        Object dev = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                        if (dev != null) {
+                            Object dvd = XposedHelpers.callMethod(dev, "getDvdStr");
+                            if (dvd instanceof String) {
+                                String s = (String) dvd;
+                                if (s.endsWith(TABLET_DVD_SUFFIX) || s.contains(TABLET_DVD_MARKER)) {
+                                    param.setResult(Boolean.FALSE);
+                                    return;
+                                }
+                            }
+                        }
+                    } catch (Throwable ignore) {}
+                    if (Boolean.FALSE.equals(param.getResult())) {
+                        param.setResult(Boolean.TRUE);
+                        XposedBridge.log("onetfeat: SCM.e forced true");
+                    }
+                    XposedBridge.log("onetfeat: SCM.e RET=" + param.getResult());
+                }
+            });
+            XposedBridge.log("onetfeat: scm hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log("onetfeat: scm hook failed: " + t);
+        }
+        try {
+            Class<?> acct = XposedHelpers.findClass("com.oplus.onet.account.ONetAccountManager", lpparam.classLoader);
+            XposedBridge.hookAllMethods(acct, "getAccountMatchRelation", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.getResult() instanceof Integer && ((Integer) param.getResult()) != 2) {
+                        XposedBridge.log("onetfeat: accountMatchRelation " + param.getResult() + " -> 2");
+                        param.setResult(2);
+                    }
+                }
+            });
+            XposedBridge.log("onetfeat: account hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log("onetfeat: account hook failed: " + t);
+        }
+        try {
+            Class<?> di = XposedHelpers.findClass("com.heytap.accessory.bean.DeviceInfo", lpparam.classLoader);
+            XposedBridge.hookAllMethods(di, "setConnectType", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.args.length >= 1 && param.args[0] instanceof Integer) {
+                        int v = (Integer) param.args[0];
+                        if (v < 1 || v > 63) {
+                            XposedBridge.log("onetfeat: setConnectType clamp " + v);
+                            param.args[0] = 1;
+                        }
+                    }
+                }
+            });
+            XposedBridge.log("onetfeat: DeviceInfo hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log("onetfeat: DeviceInfo hook failed: " + t);
+        }
+        try {
+            Class<?> core = XposedHelpers.findClass("com.oplus.onet.manager.ONetCoreManager", lpparam.classLoader);
+            XposedBridge.hookAllMethods(core, "getLocalDevice", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Object dev = param.getResult();
+                    if (dev == null) return;
+                    try {
+                        int t = (Integer) XposedHelpers.callMethod(dev, "getDeviceType");
+                        if (t != 10) {
+                            XposedHelpers.callMethod(dev, "setDeviceType", 10);
+                            XposedBridge.log("onetfeat: localDevice type " + t + " -> 10");
+                        }
+                    } catch (Throwable e) {
+                        XposedBridge.log("onetfeat: localDevice patch fail " + e);
+                    }
+                }
+            });
+            XposedBridge.log("onetfeat: localDevice hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log("onetfeat: localDevice hook failed: " + t);
+        }
+        try {
+            Class<?> od = XposedHelpers.findClass("com.oplus.onet.device.ONetDevice", lpparam.classLoader);
+            XposedBridge.hookAllMethods(od, "getDvdStr", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Object r = param.getResult();
+                    if (r == null || ((String) r).length() == 0) {
+                        param.setResult(HOST_DVD);
+                        if (dvLog++ < 20) XposedBridge.log("onetfeat: onet ONetDevice.getDvdStr patched");
+                    }
+                }
+            });
+            XposedBridge.log("onetfeat: onet ONetDevice.getDvdStr hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log("onetfeat: onet ONetDevice hook failed: " + t);
+        }
+    }
+}

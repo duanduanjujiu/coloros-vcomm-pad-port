@@ -1,0 +1,139 @@
+# ColorOS 通信共享平板端移植（coloros-vcomm-pad-port）
+
+把 ColorOS 14 平板端的「通信共享 / 多端通信」（virtual-modem、VirtualCommService、VirtualData、
+ONet 平板角色）移植到一台已 Root 的 ColorOS 14 手机上的非官方实验项目，让手机可以作为
+**平板端（consumer / slave）** 接收另一台 ColorOS 手机共享的 SIM、通话、短信和移动数据。
+
+> 本仓库**不包含**任何 OPPO / ColorOS 专有 APK、JAR、so 或固件文件，只包含脚本、补丁源码、
+> 构建脚本和技术文档；所需的厂商文件请从你自己的设备与系统包中提取（见下文）。
+> 仅供个人设备研究、学习使用，请遵守当地法律与软件许可；所有风险自负。
+
+## 测试环境
+
+| 角色 | 设备 | 系统 | 备注 |
+|---|---|---|---|
+| 被改造端（平板角色 / slave） | OPPO Find N（或其它 ColorOS 14 手机） | ColorOS 14 / Android 14 | Magisk + Zygisk Next + LSPosed 2.2.2，需要 Root |
+| 主机（master） | 一加 13（或其它较新 ColorOS 手机） | ColorOS 17 | 无需 Root，保持亮屏、插卡并开启移动数据；用系统「互联 / 通信共享」面板连接被改造端 |
+
+> 不同机型/ROM 版本的系统类名、协议版本可能不同，本项目中的类名与 hook 点基于上述环境整理，
+> 换机型需要自行核对。
+
+## 已实现的功能
+
+- 平板角色接入：被改造端以 ONet 平板设备身份（deviceType=10）与主机配对。
+- SIM 同步与虚拟 SIM：主机把 SIM 信息同步到被改造端，被改造端加载虚拟 SIM（示例中为副卡槽 slot 1）。
+- 通话 / 短信：通过平板端 virtual-modem 栈工作（在测试环境中短信可用，通话相关随基带/IMS 支持情况而定）。
+- 移动数据共享：通过 Wi-Fi P2P 数据通道把主机的蜂窝数据共享到被改造端，被改造端出现
+  `ovnet1` 虚拟蜂窝网络（`CONNECTED` + Android `VALIDATED`），普通 App 可经主机上网。
+
+## 一次性配置
+
+### 1. 准备厂商文件（不随仓库分发）
+
+按 [magisk-module/assets/README.md](magisk-module/assets/README.md) 的说明，从你自己的设备与
+ColorOS 14 平板固件中提取文件并放入 `magisk-module/assets/` 及 `magisk-module/padbin`、`padlib`。
+其中三个 bootclasspath/service jar 需要按 [docs/hybrid-jars.md](docs/hybrid-jars.md) 做混合构建
+（用手机原 jar 为底，补入平板端新增的类和接口）。
+
+### 2. 填好自己的设备标识
+
+编辑 [lsposed-module/src/com/mcode/onetfeat/Hook.java](lsposed-module/src/com/mcode/onetfeat/Hook.java)
+开头的 4 个常量：
+
+```java
+private static final String HOST_DVD = "REPLACE_WITH_HOST_DVD";        // 主机的 ONet DVD（12 位十六进制）
+private static final String HOST_DVD_SUFFIX = "HOST";                  // HOST_DVD 后 4 位
+private static final String TABLET_DVD_SUFFIX = "TABL";                // 要拒绝的真实平板 DVD 后 4 位
+private static final String TABLET_DVD_MARKER = "REPLACE_WITH_TABLET_MARKER"; // 真实平板 DVD 特征子串（可选）
+```
+
+这些值（ONet DVD，例如 LSPosed 日志里 `connectedList=... mDvd=...` 或 `ONetDevice.getDvdStr()` 的返回值）
+来自你自己的两台设备，用于：
+
+- 让被改造端只接受主机的连接（`allowConnect` / `d1` 白名单）；
+- 拒绝真实平板（例如你家里已有的平板）的 ONet 连接，避免被改造端连错设备。
+
+### 3. 构建并安装 LSPosed 模块
+
+依赖：JDK 11+、Android build-tools、android.jar（API 34+）、XposedBridgeApi jar。
+
+```powershell
+$env:JAVA_HOME = 'C:\path\to\jdk'
+$env:BUILD_TOOLS = 'C:\path\to\android-sdk\build-tools\35.0.0'
+$env:ANDROID_JAR = 'C:\path\to\android-sdk\platforms\android-34\android.jar'
+$env:XPOSED_API = 'C:\path\to\XposedBridgeApi-82.jar'
+pwsh -File lsposed-module\build.ps1
+# 生成 lsposed-module\onetfeat.apk
+```
+
+安装并在 LSPosed 管理器里启用，作用域勾选：
+`com.oplus.nas`、`com.oplus.subsys`、`com.heytap.accessory`、`com.android.phone`、`com.oplus.onet`。
+
+### 4. 安装 Magisk 模块
+
+把 `magisk-module/` 的内容（连同你准备好的 `assets/`、`padbin/`、`padlib/`）打包为
+`vcomm_port.zip`（`module.prop`、`post-fs-data.sh`、`service.sh`、`ovnet_watch.sh`、
+`install.sh` 在 zip 根目录），在 Magisk 中刷入后重启。
+
+### 5. 连接与验收
+
+1. 重启后保持被改造端亮屏（`enableWifiP2P` 需要屏幕点亮），它会在后台拉起 P2P GO。
+2. 在主机一加 13 的「互联 / 通信共享」面板里点一次连接被改造端（见下方“已知限制”）。
+3. 主机加入 P2P 组后，被改造端会自动建立 `ovnet1` 和虚拟蜂窝网络；可这样验收：
+
+```sh
+# 在已 Root 的被改造端上：
+ip -o -4 addr show dev p2p0     # 应看到 192.168.49.1/24 和 192.168.250.254/32
+ip -o -4 addr show dev ovnet1   # 应看到 192.168.250.254/24
+ip route show table ovnet1      # 应看到 default via 192.168.49.100 dev p2p0 src 192.168.250.254
+dumpsys connectivity | grep 'MOBILE\[NR\]'   # 应包含 CONNECTED 与 VALIDATED
+```
+
+## 工作原理摘要
+
+- **互联栈替换**：把被改造端的 `oplus-subsystem-service.jar`、`VirtualCommService.apk`、
+  `NetworkAssistSys.apk`（com.oplus.nas）等换成 ColorOS 14 平板端实现，并用混合 jar 补齐
+  平板端依赖但手机端缺失的 bootclasspath 接口/方法；通过 tmpfs 屏蔽原 oat 强制 ART 使用新 dex。
+- **协议握手**：主机下发 CtrlChannelEnable / VerCode / NetworkShareConfig 等消息，平板端 NAS
+  进入 ShareConfirm → DataReady 状态机，建立 DTMP 数据通道与虚拟数据呼叫。
+- **关键问题 1：slot 不一致**：主机的 `MasterSlaveNetworkInfoUpdate.slotId` 来自主机当前数据
+  网络的 SIM 槽位（示例为 0），而被改造端只有 slot 1 的虚拟 SIM，导致
+  `dataReadyRecvSetupDataCall networkInfo slot mismatch` 并 10 秒超时（cause 4356）。
+  LSPosed 模块 hook `MasterSlaveNetworkInfoUpdate.getSlotId()` 将其映射为 1 后解决。
+- **关键问题 2：内核缺少 ovnet 网卡**：ColorOS 平板内核带有 `ovnet` 虚拟网卡驱动；手机内核
+  执行 `ip link add ... type ovnet` 返回 `Operation not supported`，导致 netd 报
+  `cannot find interface ovnet1: No such device`。解决办法是在 `ovnet_watch.sh` 守护循环里用
+  内核已支持的 `dummy` 类型创建同名 `ovnet1`，给 `p2p0` 加别名 IP `192.168.250.254/32`，
+  并把 `table ovnet1` 的默认路由改到主机 P2P 地址 `192.168.49.100`（主机会在
+  `p2p0 ↔ rmnet_data*` 上做转发和 NAT）。
+- **ONet 设备身份**：LSPosed 模块在 `com.oplus.onet` / `com.heytap.accessory` / `com.oplus.subsys`
+  中把设备伪装为平板（deviceType=10）、修正账号匹配、限制只连主机不连真实平板等。
+
+更详细的状态机、hook 列表与踩坑记录见 [docs/architecture.md](docs/architecture.md) 和
+[docs/hybrid-jars.md](docs/hybrid-jars.md)。
+
+## 已知限制
+
+- **每次被改造端重启后，仍需在主机互联面板手动点一次连接**：被改造端 ONet 向主机上报 P2P GO
+  信息时 DBG 层报 `msgOptimizer ... not existed in RouterBase or NeighborBase`（错误码 -607），
+  主机不会自动入组；该问题在本项目中未修复。
+- 被改造端需要保持 **亮屏**（息屏时 `enableWifiP2P: isAllow:false`，影响 P2P 建立/恢复）。
+- 手机内核没有 ovnet 驱动，本项目用 dummy 网卡 + 静态路由的近似方案替代，IPv6 转发未验证，
+  仅确认 IPv4 流量（包括 Android 网络校验 `VALIDATED`）可用。
+- 仅在两台具体机型和 ROM 版本上实测；ColorOS 升级到新版本后协议/类名变动可能导致失效。
+- 不要通过 `svc wifi disable` 关闭被改造端 Wi-Fi（会停掉 P2P/OAF 通道）。
+- 调试时若打开 `persist.sys.assert.panic=true` 可能会触发系统「反馈工具箱」自动抓日志，
+  调试完请恢复为 `false`。
+
+## 仓库结构
+
+```
+coloros-vcomm-pad-port/
+├─ README.md
+├─ docs/
+│  ├─ architecture.md       # 整体架构、状态机、hook 清单与踩坑记录
+│  └─ hybrid-jars.md        # 混合 bootclasspath / service jar 的构建方法
+├─ lsposed-module/          # LSPosed 模块源码与构建脚本
+└─ magisk-module/           # Magisk 模块脚本（模块资源需自行准备）
+   └─ assets/README.md      # 需要从自有设备/固件提取的文件清单
+```

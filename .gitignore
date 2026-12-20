@@ -1,0 +1,14 @@
+# build outputs
+lsposed-module/classes/
+lsposed-module/mod.jar
+lsposed-module/dex_out/
+lsposed-module/*.apk
+lsposed-module/debug.keystore
+magisk-module/assets/apk/
+magisk-module/assets/jar/
+magisk-module/assets/bin/
+magisk-module/assets/odmlib/
+magisk-module/assets/patched/
+magisk-module/odmlib_merged/
+magisk-module/orig/
+magisk-module/pad14/

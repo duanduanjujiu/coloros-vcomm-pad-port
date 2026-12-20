@@ -1,0 +1,6 @@
+id=vcomm_port
+name=ColorOS 通信共享平板端移植 (vcomm_port)
+version=0.1.0
+versionCode=1
+author=duanduanjujiu
+description=把 ColorOS 14 平板端 virtual-modem/通信共享组件移植到手机（需 Magisk + LSPosed）。禁用方式: touch /data/adb/modules/vcomm_port/disable 后重启。
