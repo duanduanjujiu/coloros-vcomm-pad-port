@@ -25,6 +25,11 @@ ONet 平板角色）移植到一台已 Root 的 ColorOS 14 手机上的非官方
 - 通话 / 短信：通过平板端 virtual-modem 栈工作（在测试环境中短信可用，通话相关随基带/IMS 支持情况而定）。
 - 移动数据共享：通过 Wi-Fi P2P 数据通道把主机的蜂窝数据共享到被改造端，被改造端出现
   `ovnet1` 虚拟蜂窝网络（`CONNECTED` + Android `VALIDATED`），普通 App 可经主机上网。
+- 免手动连接：被改造端重启后，ONet 会自动完成对主机的无感发现、BLE 配对、DMTP 握手、
+  P2P 入组和虚拟数据建立，**不再需要先在主机「互联 / 通信共享」面板手动点连接**。
+- BT 回退路径兼容：Find N 的系统框架没有 `IOplusNetworkCmdService.createTunDev`，平板版 NAS
+  在息屏/省电回退到 `bt-vnet` 通道时会崩溃。LSPosed 模块现在会拦截 BT 通道切换并保持已建立的
+  Wi-Fi P2P 通道（含息屏保活），息屏不再导致 `com.oplus.nas` 崩溃或连接丢失。
 
 ## 一次性配置
 
@@ -77,8 +82,11 @@ pwsh -File lsposed-module\build.ps1
 
 ### 5. 连接与验收
 
-1. 重启后保持被改造端亮屏（`enableWifiP2P` 需要屏幕点亮），它会在后台拉起 P2P GO。
-2. 在主机一加 13 的「互联 / 通信共享」面板里点一次连接被改造端（见下方“已知限制”）。
+1. 重启后保持被改造端亮屏（`enableWifiP2P` 需要屏幕点亮），并确认主机亮屏、已插卡、开启移动数据和通信共享。
+2. **不需要在主机上点击连接。** 被改造端的 ONet 会无感发现主机并配对，LSPosed 模块会自动补齐
+   ONet DBR 的 OAF 数据通道；随后被改造端拉起 P2P GO，把 GO 信息经 DBR 发给主机，主机自动入组。
+   首次开机可能等待数十秒（等主机开始无感广播、本机 Accessory 框架就绪），可在 LSPosed 日志中
+   观察 `onetfeat: DBR agent retry #...` 与 `onetfeat: DBR onFindPeerAgentsResponse result=0 peers=1`。
 3. 主机加入 P2P 组后，被改造端会自动建立 `ovnet1` 和虚拟蜂窝网络；可这样验收：
 
 ```sh
@@ -108,18 +116,30 @@ dumpsys connectivity | grep 'MOBILE\[NR\]'   # 应包含 CONNECTED 与 VALIDATED
   `p2p0 ↔ rmnet_data*` 上做转发和 NAT）。
 - **ONet 设备身份**：LSPosed 模块在 `com.oplus.onet` / `com.heytap.accessory` / `com.oplus.subsys`
   中把设备伪装为平板（deviceType=10）、修正账号匹配、限制只连主机不连真实平板等。
+- **免手动连接（DBR 通道重试）**：开机第一次无感连接时，`com.oplus.onet` 的 DBR 会在本机
+  Accessory 框架就绪之前请求 OAF `ConsumerDataAgent`，失败后 DBR 不自行重试，导致后面
+  P2P GO 信息走 DBR `msgOptimizer` 时因主机不在 `RouterBase/NeighborBase` 报 `-607`，
+  主机收不到 GO 信息而不会自动入组。LSPosed 模块现在会在该请求失败时延迟重新
+  `requestAgent`，成功建立 DBR 邻居后 GO 信息即可正常送达主机。详见
+  [docs/auto-connect.md](docs/auto-connect.md)。
 
 更详细的状态机、hook 列表与踩坑记录见 [docs/architecture.md](docs/architecture.md) 和
 [docs/hybrid-jars.md](docs/hybrid-jars.md)。
 
 ## 已知限制
 
-- **每次被改造端重启后，仍需在主机互联面板手动点一次连接**：被改造端 ONet 向主机上报 P2P GO
-  信息时 DBG 层报 `msgOptimizer ... not existed in RouterBase or NeighborBase`（错误码 -607），
-  主机不会自动入组；该问题在本项目中未修复。
-- 被改造端需要保持 **亮屏**（息屏时 `enableWifiP2P: isAllow:false`，影响 P2P 建立/恢复）。
+- 免手动连接依赖主机处于**亮屏/可无感广播且开启通信共享**的状态；如果主机休眠或关闭了通信共享，
+  主机可能停止广播或主动挂起/断开数据共享，此时唤醒主机即可，无需在主机上重新配置被改造端。
+- 被改造端**首次建立连接时仍建议保持亮屏**（`enableWifiP2P` 需要屏幕点亮）。连接建立后，修复版
+  模块会拦截 BT 回退并保活 P2P，实测息屏超过 2 分钟不崩溃、会话与虚拟网络保持，亮屏后仍为
+  `CONNECTED + VALIDATED`；但系统深度休眠仍可能影响 Wi-Fi 底层，必要时点亮屏幕即可恢复。
 - 手机内核没有 ovnet 驱动，本项目用 dummy 网卡 + 静态路由的近似方案替代，IPv6 转发未验证，
   仅确认 IPv4 流量（包括 Android 网络校验 `VALIDATED`）可用。
+- **蓝牙 BT（`bt-vnet`）回退已禁用**：Find N 的框架没有 `createTunDev`，也无法在普通应用进程
+  直接创建 TUN；为兼容旧框架，LSPosed 模块会拦截 NAS 的 BT 通道切换/申请并统一改用 Wi-Fi P2P，
+  同时阻止息屏定时器关闭仍在使用的 P2P。因此息屏时不会崩溃或掉线，但也**不会真正使用蓝牙数据
+  通道**；若 Wi-Fi P2P 本身不可用，需要保持亮屏/重新建立 P2P。详见
+  [docs/bt-fallback.md](docs/bt-fallback.md)。
 - 仅在两台具体机型和 ROM 版本上实测；ColorOS 升级到新版本后协议/类名变动可能导致失效。
 - 不要通过 `svc wifi disable` 关闭被改造端 Wi-Fi（会停掉 P2P/OAF 通道）。
 - 调试时若打开 `persist.sys.assert.panic=true` 可能会触发系统「反馈工具箱」自动抓日志，
@@ -132,6 +152,8 @@ coloros-vcomm-pad-port/
 ├─ README.md
 ├─ docs/
 │  ├─ architecture.md       # 整体架构、状态机、hook 清单与踩坑记录
+│  ├─ auto-connect.md       # 免手动连接：DBR -607 根因、重试修复与验证记录
+│  ├─ bt-fallback.md        # BT(bt-vnet) 回退崩溃：createTunDev 缺失、兼容降级与验证记录
 │  └─ hybrid-jars.md        # 混合 bootclasspath / service jar 的构建方法
 ├─ lsposed-module/          # LSPosed 模块源码与构建脚本
 └─ magisk-module/           # Magisk 模块脚本（模块资源需自行准备）

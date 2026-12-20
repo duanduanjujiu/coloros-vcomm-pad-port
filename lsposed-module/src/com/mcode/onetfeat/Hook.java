@@ -9,6 +9,139 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
 public class Hook implements IXposedHookLoadPackage {
     private static long lastListLog = 0L;
 
+    // ===== ONet DBR channel bootstrap retry (fixes P2P GO info -607 / host never joins) =====
+    private static final Object DBR_LOCK = new Object();
+    private static long dbrLastSchedule = 0L;
+    private static int dbrFailCount = 0;
+    private static int dbrRetryEpoch = 0;
+    private static int dbrRetryLogs = 0;
+    private static java.util.concurrent.ScheduledExecutorService DBR_SES = null;
+
+    private static Object dbrField(Object obj, String name) {
+        try {
+            java.lang.reflect.Field f = obj.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            return f.get(obj);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static Object dbrContext() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getDeclaredMethod("currentApplication").invoke(null);
+            if (app != null) return app;
+        } catch (Throwable ignore) {}
+        try {
+            Class<?> ag = Class.forName("android.app.AppGlobals");
+            Object app = ag.getDeclaredMethod("getInitialApplication").invoke(null);
+            if (app != null) return app;
+        } catch (Throwable ignore) {}
+        return null;
+    }
+
+    private static void dbrScheduleRetry(final ClassLoader cl, final Object info, final Object listener, final String why) {
+        if (info == null || listener == null) return;
+        final int waitMs;
+        final int epoch;
+        synchronized (DBR_LOCK) {
+            long now = System.nanoTime() / 1000000L;
+            if (now - dbrLastSchedule < 600L) return;
+            dbrLastSchedule = now;
+            dbrFailCount++;
+            epoch = ++dbrRetryEpoch;
+            waitMs = Math.min(1000 + 300 * dbrFailCount, 4000);
+        }
+        if (dbrRetryLogs++ < 60) {
+            XposedBridge.log("onetfeat: DBR agent retry #" + dbrFailCount + " in " + waitMs + "ms (" + why + ")");
+        }
+        try {
+            java.util.concurrent.ScheduledExecutorService ses;
+            synchronized (DBR_LOCK) {
+                if (DBR_SES == null) DBR_SES = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+                ses = DBR_SES;
+            }
+            ses.schedule(new Runnable() {
+                @Override public void run() {
+                    synchronized (DBR_LOCK) {
+                        if (epoch != dbrRetryEpoch) return;
+                    }
+                    try {
+                        Object ctx = dbrContext();
+                        if (ctx == null) {
+                            XposedBridge.log("onetfeat: DBR retry context null");
+                            return;
+                        }
+                        Class<?> cda = XposedHelpers.findClass("com.oplus.onet.datachannel.oaf.ConsumerDataAgent", cl);
+                        Class<?> infoCls = Class.forName("com.oplus.sdp.r8.c", false, cl);
+                        Class<?> listenerCls = Class.forName("com.oplus.sdp.s8.d", false, cl);
+                        java.lang.reflect.Method m = null;
+                        for (java.lang.reflect.Method cand : cda.getDeclaredMethods()) {
+                            if (!cand.getName().equals("requestAgent") || cand.getParameterTypes().length != 3) continue;
+                            Class<?>[] pt = cand.getParameterTypes();
+                            if (pt[1].isAssignableFrom(infoCls) && pt[2].isAssignableFrom(listenerCls)) { m = cand; break; }
+                        }
+                        if (m == null) {
+                            XposedBridge.log("onetfeat: DBR requestAgent method not found");
+                            return;
+                        }
+                        m.invoke(null, ctx, info, listener);
+                        if (dbrRetryLogs++ < 60) XposedBridge.log("onetfeat: DBR requestAgent retry issued");
+                    } catch (Throwable t) {
+                        XposedBridge.log("onetfeat: DBR retry failed " + t);
+                    }
+                }
+            }, waitMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            XposedBridge.log("onetfeat: DBR schedule failed " + t);
+        }
+    }
+
+    private void hookOnetDbr(final LoadPackageParam lpparam) {
+        try {
+            final Class<?> cda = XposedHelpers.findClass("com.oplus.onet.datachannel.oaf.ConsumerDataAgent", lpparam.classLoader);
+            XposedBridge.hookAllMethods(cda, "onFindPeerAgentsResponse", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        Object[] peers = (param.args != null && param.args.length > 0) ? (Object[]) param.args[0] : null;
+                        int result = (param.args != null && param.args.length > 1 && param.args[1] instanceof Integer) ? (Integer) param.args[1] : -1;
+                        int n = peers == null ? 0 : peers.length;
+                        if (dbrRetryLogs++ < 60) XposedBridge.log("onetfeat: DBR onFindPeerAgentsResponse result=" + result + " peers=" + n);
+                        if (result != 0 || n == 0) {
+                            Object info = dbrField(param.thisObject, "mDataChannelInfo");
+                            Object listener = dbrField(param.thisObject, "mDataAgentListener");
+                            dbrScheduleRetry(lpparam.classLoader, info, listener, "result=" + result + " peers=" + n);
+                        } else {
+                            synchronized (DBR_LOCK) { dbrFailCount = 0; }
+                        }
+                    } catch (Throwable t) {
+                        XposedBridge.log("onetfeat: DBR response hook err " + t);
+                    }
+                }
+            });
+            XposedBridge.log("onetfeat: onet DBR ConsumerDataAgent retry hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log("onetfeat: onet DBR retry hook failed: " + t);
+        }
+        try {
+            final Class<?> agentCb = XposedHelpers.findClass("com.oplus.onet.datachannel.oaf.ConsumerDataAgent$a", lpparam.classLoader);
+            XposedBridge.hookAllMethods(agentCb, "onError", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        if (dbrRetryLogs++ < 60) XposedBridge.log("onetfeat: DBR requestAgent onError " + java.util.Arrays.toString(param.args));
+                        Object info = dbrField(param.thisObject, "a");
+                        Object listener = dbrField(param.thisObject, "b");
+                        dbrScheduleRetry(lpparam.classLoader, info, listener, "agentOnError");
+                    } catch (Throwable t) {}
+                }
+            });
+            XposedBridge.log("onetfeat: onet DBR agent error retry hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log("onetfeat: onet DBR agent error hook failed: " + t);
+        }
+    }
+
     // ===== Device IDs: fill in with your own devices' ONet DVDs before building =====
     // Master phone (inserts SIM, provides communication sharing) ONet DVD (12 hex chars).
     private static final String HOST_DVD = "REPLACE_WITH_HOST_DVD";
@@ -618,6 +751,110 @@ public class Hook implements IXposedHookLoadPackage {
         } catch (Throwable t) { XposedBridge.log("onetfeat: nas slot hook fail " + t); }
     }
 
+    // ===== NAS BT(vnet) fallback compatibility for ROMs without IOplusNetworkCmdService.createTunDev =====
+    // This ROM has no createTunDev(String,String,int). Pad NAS falls back to the BT (bt-vnet)
+    // channel when the screen is off / idle and then throws NoSuchMethodError in o7.a.b().
+    // Keep the already established Wi-Fi P2P channel instead: block the BT switch, coerce BT
+    // channel requests to P2P, refuse a direct BT require, and keep P2P alive for the screen-off timer.
+    private static int nasBtLog = 0;
+
+    private static boolean nasFieldBool(Object obj, String name) {
+        try {
+            Class<?> c = obj.getClass();
+            while (c != null) {
+                try {
+                    java.lang.reflect.Field f = c.getDeclaredField(name);
+                    f.setAccessible(true);
+                    return f.getBoolean(obj);
+                } catch (NoSuchFieldException e) {
+                    c = c.getSuperclass();
+                }
+            }
+        } catch (Throwable ignore) {}
+        return false;
+    }
+
+    private static boolean nasScreenOn(ClassLoader cl) {
+        try {
+            Class<?> mc = XposedHelpers.findClass("com.oplus.nas.data.virtualdata.comm.m", cl);
+            Object inst = XposedHelpers.getStaticObjectField(mc, "f");
+            if (inst == null) {
+                java.lang.reflect.Method a = mc.getDeclaredMethod("a");
+                a.setAccessible(true);
+                inst = a.invoke(null);
+            }
+            if (inst == null) return true;
+            java.lang.reflect.Field d = mc.getDeclaredField("d");
+            d.setAccessible(true);
+            return d.getBoolean(inst);
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private void hookNasBtFallback(final LoadPackageParam lpparam) {
+        final ClassLoader cl = lpparam.classLoader;
+        // 1) DataChannelSwitcher.b(c): do not switch to BT on screen-off / idle.
+        try {
+            final Class<?> dc = XposedHelpers.findClass("com.oplus.nas.data.virtualdata.slave.channel.c", cl);
+            XposedBridge.hookAllMethods(dc, "b", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.args == null || param.args.length != 1) return;
+                    param.setResult(Boolean.FALSE);
+                    if (nasBtLog++ < 8) XposedBridge.log("onetfeat: NAS blocked BT fallback switch, keep P2P");
+                }
+            });
+            XposedBridge.log("onetfeat: nas BT switch guard installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: nas BT switch guard fail " + t); }
+        // 2) o7.b.g(I)/h(I): any BT (2) channel request is treated as P2P (1).
+        try {
+            final Class<?> ch = XposedHelpers.findClass("o7.b", cl);
+            XC_MethodHook coerce = new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        if (param.args != null && param.args.length >= 1 && param.args[0] instanceof Integer && ((Integer) param.args[0]) == 2) {
+                            param.args[0] = Integer.valueOf(1);
+                            if (nasBtLog++ < 8) XposedBridge.log("onetfeat: NAS BT channel request coerced to P2P");
+                        }
+                    } catch (Throwable ignore) {}
+                }
+            };
+            XposedBridge.hookAllMethods(ch, "g", coerce);
+            XposedBridge.hookAllMethods(ch, "h", coerce);
+            XposedBridge.log("onetfeat: nas BT->P2P channel coercion installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: nas BT channel coercion fail " + t); }
+        // 3) Last resort: refuse a direct BT channel request instead of calling missing createTunDev.
+        try {
+            final Class<?> btBase = XposedHelpers.findClass("o7.a", cl);
+            XposedBridge.hookAllMethods(btBase, "requireChannel", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    if (!param.thisObject.getClass().getName().endsWith(".channel.a")) return;
+                    param.setResult(Boolean.FALSE);
+                    if (nasBtLog++ < 8) XposedBridge.log("onetfeat: NAS refused BT vnet channel (createTunDev unsupported)");
+                }
+            });
+            XposedBridge.log("onetfeat: nas BT channel refusal guard installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: nas BT channel refusal fail " + t); }
+        // 4) Screen-off timer: keep P2P while the channel is in use (mEnableAction=true);
+        //    normal channel release (mEnableAction=false) still runs the original disableP2p.
+        try {
+            final Class<?> p2p = XposedHelpers.findClass("com.oplus.nas.data.virtualdata.slave.channel.P2pChannelSlave", cl);
+            XposedBridge.hookAllMethods(p2p, "disableP2p", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        Object self = param.thisObject;
+                        boolean enableAction = nasFieldBool(self, "mEnableAction");
+                        if (enableAction && !nasScreenOn(cl)) {
+                            param.setResult(Boolean.TRUE);
+                            if (nasBtLog++ < 8) XposedBridge.log("onetfeat: NAS kept P2P active while screen off");
+                        }
+                    } catch (Throwable ignore) {}
+                }
+            });
+            XposedBridge.log("onetfeat: nas P2P screen-off keepalive installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: nas P2P screen-off keepalive fail " + t); }
+    }
+
     @Override
     public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
         if ("com.oplus.subsys".equals(lpparam.packageName)) {
@@ -634,6 +871,7 @@ public class Hook implements IXposedHookLoadPackage {
         }
         if ("com.oplus.nas".equals(lpparam.packageName)) {
             hookNasCtrlChannel(lpparam);
+            hookNasBtFallback(lpparam);
             return;
         }
         if (!"com.oplus.onet".equals(lpparam.packageName)) {
@@ -792,5 +1030,6 @@ public class Hook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log("onetfeat: onet ONetDevice hook failed: " + t);
         }
+        hookOnetDbr(lpparam);
     }
 }
