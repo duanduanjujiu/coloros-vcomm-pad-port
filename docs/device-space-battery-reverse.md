@@ -1,6 +1,9 @@
 # 设备空间电量同步逆向结论（2026-12-20）
 
 > 目标：Find N（ColorOS 14）设备空间显示一加 13（ColorOS 17）的实时电量，并能打开设备详情。本文记录官方实现的逆向结论、Find N 侧尝试与约束。**最终实时电量修复未交付；Find N 已恢复稳定发布模块，主机侧确认没有安装任何软件。**
+>
+> **2026-12-21 更新：详情页已通过本地 overlay 交付，见第 10 节。** 第 9 节“强制改为 PHONE”的
+> 中间方案已撤销（Find N 无 PadConnect）；当前 README 和仓库代码以第 10 节为准。
 
 ## 1. 结论摘要
 
@@ -8,7 +11,7 @@
 2. Find N 的 `com.oplus.linker` / 插件是 C14 旧实现，只注册旧的 `com.oplus.onet.DBS_STATIC_SUBSCRIBER`，电量键也只认 `PadElectricity` / `PadIsCharging`。主机 C17 发布的是 `PhoneElectricity` / `PhoneIsCharging` / `PhoneScreenStatus`，而且根本不走旧 DBS。
 3. 因此 82% / 充电中是遗留缓存，不是当前主机读数。仅改几个键名或 hook 旧接收器不能凭空得到从未发送的电量。
 4. 在「主机不安装任何软件、不改系统、不启用 PTC 服务」的约束下，Find N 单侧没有可用的实时主机电池数据源。PTC 是 C17 的协议栈；Find N 的 accessory 14 没有 `com.oplus.pantaconnect.service.CoreService` 与 `com.oplus.pantaconnect.support` 元数据（此结论也与之前原生 DFS 移植被 PTC 阻断相互印证）。
-5. 设备详情空白是另一个兼容问题：主机被 ONet/Linker 存成 `device_type=10 (PAD)`，MyDevices 点击后让 Linker 打开 `PluginControlPadPanelActivity`，其 PC 控制插件引擎虽绑定成功，但页面透明无内容。已在本地写出 Find N 侧的 deviceType 纠正候选，尚未完成端到端验证。
+5. 设备详情空白是另一个兼容问题：主机被 ONet/Linker 存成 `device_type=10 (PAD)`，MyDevices 点击后让 Linker 打开 `PluginControlPadPanelActivity`，其 PC 控制插件引擎虽绑定成功，但页面透明无内容。中间曾尝试把类型纠正为 8，但该路径在 Find N 上依赖不存在的 PadConnect；最终撤销类型改写，改用第 10 节的本地详情页。
 
 ## 2. 逆向前提：从双端实际文件对照
 
@@ -145,7 +148,7 @@ CastClientManager: registerDelegate / open bind
 2. **允许最小主机侧电量上报**（用户已拒绝，仅记录选项）：普通可卸载 APK，前台服务读取本机电池，通过现有 P2P 发给 Find N，Find N 注入原 Device Space 数据流。无需 root，但会在主机留下应用与通知。
 3. 等官方在 Find N 上升级带 PTC CoreService 的 accessory/OPSynergy，或把此前 DFS 的整套 PTC 栈移植到 C14；成本与风险很高。
 
-## 9. Find N 单侧实施结果（21:11 更新）
+## 9. 中间结果：Find N 侧强制 PHONE 的尝试（已撤销，勿照做）
 
 按用户要求“在 Find N 这边把详情修复，并隐藏电量显示”，仅部署 Find N：
 
@@ -173,3 +176,121 @@ OPSynergyScannerImpl.c(deviceId)
 尝试把工作区已有的 C17 `PadConnect.apk`（17.4.15）作为普通数据应用安装到 Find N，安装被系统拒绝：`INSTALL_FAILED_SESSION_INVALID: Packages declaring osdk version do not match`；`--force-sdk` 同样失败，包未安装。没有从不可信第三方站点下载来源不明的旧版 APK。
 
 因此当前交付为：**电量已隐藏（已验证）；主机类型已纠正为 PHONE（数据库已验证）并已消除 Pad 透明面板路由，但点击打开完整手机详情仍缺适用于 Find N C14 的 `com.oplus.padconnect` 组件。** 需提供可安装的 C14 PadConnect APK，或接受自建一个仅显示已知设备信息的 Find N 侧详情页作为替代。没有把“详情已打开”写成已验证结论。
+
+## 10. 后续交付：撤销类型改写，使用 Find N 本地详情页（2026-12-21）
+
+> 第 9 节的“强制 host type=8”只是中间试验，**已撤销**。类型 8 需要 PadConnect，Find N 上没有这个包；
+> 保留旧类型 10 后，设备空间点击一加 13 卡片会进入本模块的本地详情页。下面记录最终实现与实测。
+
+### 10.1 为什么撤销 device_type=8
+
+`OPSynergyScannerImpl.c(deviceId)` 根据设备类型选择跳转：
+
+- Phone（8）→ `PadDeviceServiceClient` → 绑定 `com.oplus.padconnect/.devicecenter.SynergyDeviceService`；
+- 旧类型 Pad（10）→ `OpDeviceServiceClient` → `Linker` 自己的 `DeviceManagerService.jumpToPanel` →
+  `startPadPanel(deviceId)`（原实现最终落到透明无内容的 Pad 面板）。
+
+Find N 系统没有 `com.oplus.padconnect`，而工作区里的 C17 PadConnect 会因 osdk 不匹配拒绝安装。
+因此强制类型 8 反而让点击没有可路由的目标。最终兼容模块保留 Linker 中的旧类型 10，不再在
+`updateDevice/addDevice` 中改写类型，也不再执行 `UPDATE synergy_device SET device_type=8`。
+**只保留电量清理**：启动时删除主机两条遗留属性，`insertSynergyProperties` 拦截回填；其他属性不动。
+
+### 10.2 点击路由与本地详情页
+
+实测 13:09 在 Find N 设备空间点击一加 13 卡片，当前页为 `com.heytap.mydevices` 的
+`DeviceCardHomeActivity`，调用后 `topResumedActivity` 变成
+`com.oplus.linker/.host.container.activity.PluginControlPadPanelActivity`，截图仍透出下层设备空间，
+说明原 Pad 面板确实为空。插件进程中的实际 Pad Activity 是
+`com.oplus.linker.synergy.ui.padpanel.activity.ControlPadPanelActivity`。
+
+最终模块只在 `com.oplus.linker` 主进程拦截：
+
+```text
+DeviceManagerService.startPadPanel(String deviceId)
+  -> before hook，仅当 deviceId == HOST_DVD
+  -> param.setResult(null)        // 跳过原透明 Pad 面板，不启动 Activity
+  -> HostDetail.show(context, HOST_DVD)
+```
+
+`HostDetail` 是模块自带的本地详情层，不是系统对话框：
+
+- 以 `WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY` 全屏绘制；Linker 已有
+  `SYSTEM_ALERT_WINDOW=allow`，不需要 ROOT 提权或 MyDevices scope。
+- 背景与卡片为近黑/深灰，页面包含返回按钮、设备标题、连接状态卡、自动连接卡。
+- 返回按钮与系统返回键调用 `removeViewImmediate`，回到下层设备空间；不写设备空间导航栈。
+- 全屏层在 `com.oplus.linker` 主进程的 Looper 上每 1.5 秒刷新一次；离开页面移除回调。
+
+### 10.3 连接状态从哪里来
+
+详情页读取 Linker 自己的 Room 库：
+
+```sql
+SELECT deviceState FROM synergy_device WHERE device_id=HOST_DVD;
+```
+
+本机取到的值：`2` = 在线/已连接，`1` = 连接中，其余（`0`、`-1`、读取失败）= 未连接。
+页面状态文字、绿/黄/灰圆点和连接通道由该值决定；已连接时显示“蓝牙 + Wi‑Fi 直连”，
+未连接时通道显示“—”。这是设备空间本地状态，不是从主机额外读取的实时吞吐量。
+来源类：`com.oplus.linker.devicemanager.DeviceManagerService`（状态写入）与 MyDevices/连接事件流。
+
+### 10.4 自动连接开关已经接到官方设置
+
+模块没有另造一份偏好设置。Linker 主进程已有：
+
+```text
+com.oplus.linker.synergy.util.PcConnectSettingsUtils.getAutoConnectState(Context) : int
+com.oplus.linker.synergy.util.PcConnectSettingsUtils.setAutoConnectState(Context, int) : void
+com.oplus.linker.synergy.wiseconnect.senseless.SenselessConnectionUtil.getAutoConnectState(Context) : boolean
+```
+
+底层键为 `senseless_connection_switch`，由 `com.oplus.appplatform.settings` 的
+`AppSettingsProvider`（URI `content://com.oplus.appplatform.settings/secure`）保存。
+官方 PC 设置页切换时调用 `SenselessConnectionUtil.setAutoConnectState`，并发布
+`PadPanelDataBusHelper.publishDataBusMessage("isAutoConnect", "1"/"0")`；旧版 `ONet.apk` 也包含
+`senseless_connection_switch`，所以这是实际生效的设置，不是只改 UI。
+
+本地详情页直接调用官方提供方：
+
+```text
+GET_secure  senseless_connection_switch -> Bundle.value（"1"/"0"）
+PUT_secure  senseless_connection_switch  Bundle("value" = "1"/"0")
+```
+
+同时更新 Linker 数据库中主机行的
+`device_property.isAutoConnect`（`1`/`0`），使设备空间自身读取的属性与系统设置一致。
+缺失值按官方默认 `true` 处理。注意：没有向主机发布新的 DataBus/连接通知，也没有验证主机端
+UI 图标同步；主机端行为以实际是否重连为准，`auto-connect` 的既有逻辑仍可覆盖连接。
+
+### 10.5 实测记录（最终合并版）
+
+最终构建产物 SHA-256：`c18c2de8f5679d9b5bd3b817da86bfd70dca392a37da5c0cefca1f1c57bf96b2`（33221 B）。
+构建源 = 旧稳定 E18 网络钩子 + 电量清理 + `HostDetail.java`；没有并入此前针对原厂
+`VirtualCommServiceImpl` 的实验性 `enableWifiP2PInner/mIsVerify/mSimReady` 补丁（它们面向错误组件，已存档但不发布）。
+
+| 检查 | 操作 | 结果 |
+|---|---|---|
+| 打开详情 | 设备空间点一加 13（坐标约 1560,500） | focus 变成 `com.oplus.linker` 的本地详情层，截图见下 |
+| 显示内容 | 静态截图 + 1.5 s 刷新 | 标题“一加 13”，状态“已连接”，连接通道“蓝牙 + Wi‑Fi 直连”，开关为绿/开 |
+| 关闭自动连接 | 点开关（约 1728,1025） | 页面“已关闭”，`GET_secure=0`，`synergy_db.isAutoConnect="0"` |
+| 重新开启 | 再点开关 | 页面“已开启”，`GET_secure=1`，`isAutoConnect="1"` |
+| 返回 | 返回按钮与系统 Back | 焦点回到 `com.heytap.mydevices/...DeviceCardHomeActivity` |
+| Linker 重启 | `kill -9 $(pidof com.oplus.linker)` 后重开卡片 | `onetfeat-detail: Linker host detail hook installed`，页面仍正常，设置仍为开 |
+| 网络回归 | 详情页操作前/后 | `gsm.sim.state=LOADED`，`p2p0 UP`，`ovnet1=192.168.250.254/24`，`MOBILE[NR] CONNECTED extra: ovnet`、`VALIDATED` 保持 |
+
+查看最终 HTTPS 状态截图：`docs/images/device-space-oneplus13-detail.png`（开启）与
+`docs/images/device-space-oneplus13-detail-off.png`（关闭）。截图中的绿色圆点来自
+`deviceState=2`；实际验证时共享网络是 `p2p0` 上的 `ovnet1`（IP 192.168.250.254，路由默认
+经主机 P2P 网关 192.168.49.100）。`ovnet1` 本身显示 UNKNOWN 是 dummy 网卡 + 静态路由方案的
+已知表现，验收看 `dumpsys connectivity` 的 `NetworkAgentInfo`。
+
+### 10.6 源码位置和限制
+
+- `lsposed-module/src/com/mcode/onetfeat/Hook.java`：`hookLinkerHostDetail` 拦截主机 ID 的 startPadPanel；
+  `hookDeviceSpaceFix` 只做电池清理，保留主机旧类型。
+- `lsposed-module/src/com/mcode/onetfeat/HostDetail.java`：详情层、状态轮询、官方设置读写。
+- 需要在 LSPosed 中给 `com.oplus.linker` scope；`com.heytap.mydevices` 不需要 scope，也不改它的 APK。
+- 只在本机 Find N ColorOS 14.10.90 + 一加13 ColorOS 17 上验证。若 Linker 更新后
+  `DeviceManagerService.startPadPanel` 或 `PcConnectSettingsUtils` 改名，需要按日志重定位。
+- 详情页是本地覆盖层而非 Fragment，主 Activity 仍是 MyDevices；多窗口/分屏下覆盖层可能不按
+  应用窗口裁剪，需继续打磨。没有实现实时主机电量、主机端开关图标同步、或从主机读回开关状态。
+- 排查细节（白名单、DB 读取、时序、日志命令）见 [troubleshooting.md](troubleshooting.md)。

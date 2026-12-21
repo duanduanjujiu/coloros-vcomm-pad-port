@@ -856,30 +856,14 @@ public class Hook implements IXposedHookLoadPackage {
     }
 
     // ===== ColorOS 14 Device Space compatibility for a ColorOS 17 phone host =====
-    // The host is reported through the legacy ONet bridge with deviceType=10 (PAD) and
-    // modelId of a tablet. Device Space then routes the card to the pad/PC cast panel, which
-    // is transparent for this mixed pair. Present it as a phone (8) before DeviceManagerService
-    // writes its Room row / notifies clients.
+    // Real-time host battery is PTC-only on the ColorOS 17 host. Hide the stale legacy
+    // 82%/charging cache instead of showing a false reading. The host is intentionally
+    // NOT rewritten to device_type=8 here: that phone route needs PadConnect, which is
+    // absent on Find N. Keeping the legacy type lets our local detail page intercept it.
     private static final Object DS_LOCK = new Object();
     private static int dsLogs = 0;
     private static void dsLog(String s) {
         if (dsLogs++ < 40) XposedBridge.log("onetfeat-devspace: " + s);
-    }
-
-    private static void correctHostType(Object candidate, String where) {
-        if (!(candidate instanceof java.util.List)) return;
-        try {
-            for (Object d : (java.util.List<?>) candidate) {
-                if (d == null) continue;
-                Object id = XposedHelpers.callMethod(d, "getDeviceId");
-                if (!HOST_DVD.equals(id)) continue;
-                Object t = XposedHelpers.callMethod(d, "getDeviceType");
-                if (t instanceof Integer && ((Integer) t).intValue() != 8) {
-                    XposedHelpers.callMethod(d, "setDeviceType", 8);
-                    dsLog("host deviceType " + t + " -> 8 via " + where);
-                }
-            }
-        } catch (Throwable t) { dsLog("correctHostType fail " + t); }
     }
 
     // Drop only the two stale battery properties of the host. Other properties
@@ -894,10 +878,7 @@ public class Hook implements IXposedHookLoadPackage {
                         android.database.sqlite.SQLiteDatabase.OPEN_READWRITE);
                 try {
                     int n = db.delete("device_property", BATTERY_WHERE, null);
-                    // One-time migration for existing installs: Linker may be launched by
-                    // MyDevices without any new ONet update, so normalize the persisted type too.
-                    db.execSQL("UPDATE synergy_device SET device_type=8 WHERE device_id='" + HOST_DVD + "'");
-                    dsLog("purged stale host battery properties rows=" + n + ", normalized persisted host type to 8");
+                    dsLog("purged stale host battery properties rows=" + n);
                 } finally { db.close(); }
             } catch (Throwable t) { dsLog("purge battery cache fail " + t); }
         }
@@ -909,19 +890,6 @@ public class Hook implements IXposedHookLoadPackage {
         try {
             final Class<?> binder = XposedHelpers.findClass(
                     "com.oplus.linker.devicemanager.DeviceManagerService$binder$1", lpparam.classLoader);
-            for (final String name : new String[]{"updateDevice", "addDevice"}) {
-                try {
-                    XposedBridge.hookAllMethods(binder, name, new XC_MethodHook() {
-                        @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                            try {
-                                if (param.args != null && param.args.length > 0) {
-                                    correctHostType(param.args[0], name);
-                                }
-                            } catch (Throwable t) { dsLog("type hook fail " + t); }
-                        }
-                    });
-                } catch (Throwable t) { dsLog("hook " + name + " fail " + t); }
-            }
             // If any producer still sends the legacy battery properties for the host,
             // strip them before DeviceManagerService inserts them into Room.
             try {
@@ -944,14 +912,43 @@ public class Hook implements IXposedHookLoadPackage {
                     }
                 });
             } catch (Throwable t) { dsLog("hook insertSynergyProperties fail " + t); }
-            dsLog("DeviceManagerService compatibility hooks installed");
+            dsLog("Device Space battery compatibility hooks installed");
             purgeHostBatteryCache();
         } catch (Throwable t) { dsLog("hook setup fail " + t); }
+    }
+
+    // ===== Device Space: local OnePlus 13 detail page (Find N only) =====
+    // Find N has no compatible com.oplus.padconnect package for the OEM phone-detail
+    // route. Intercept only the host's legacy Pad panel launch and show our local page.
+    // See HostDetail.java for the overlay, live connection status and auto-connect switch.
+    private void hookLinkerHostDetail(final LoadPackageParam lpparam) {
+        if (!"com.oplus.linker".equals(lpparam.processName)) return;
+        try {
+            final Class<?> svc = XposedHelpers.findClass(
+                    "com.oplus.linker.devicemanager.DeviceManagerService", lpparam.classLoader);
+            XposedBridge.hookAllMethods(svc, "startPadPanel", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        if (param.args == null || param.args.length != 1 || !(param.args[0] instanceof String)) return;
+                        if (!HOST_DVD.equals(param.args[0])) return;
+                        param.setResult(null);
+                        XposedBridge.log("onetfeat-detail: opening host detail for " + param.args[0]);
+                        HostDetail.show((android.content.Context) param.thisObject, HOST_DVD);
+                    } catch (Throwable t) {
+                        XposedBridge.log("onetfeat-detail: open host detail fail " + t);
+                    }
+                }
+            });
+            XposedBridge.log("onetfeat-detail: Linker host detail hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log("onetfeat-detail: hook Linker host detail fail " + t);
+        }
     }
 
     @Override
     public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
         if ("com.oplus.linker".equals(lpparam.packageName)) {
+            hookLinkerHostDetail(lpparam);
             hookDeviceSpaceFix(lpparam);
             return;
         }

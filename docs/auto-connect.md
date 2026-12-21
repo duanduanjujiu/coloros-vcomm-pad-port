@@ -87,8 +87,9 @@ DBR `msgOptimizer` 消息，因而绕过了失败点。这不是主机缺少配�
 ## 4. 实测验证（Find N 冷启动）
 
 环境：Find N 重启进入系统，保持亮屏；主机一加 13 全程**没有**任何手动点击，也没有重装/改动主机侧。
-模块安装后 LSPosed 作用域：`com.oplus.onet`、`com.heytap.accessory`、`com.android.phone`、
-`com.oplus.nas`、`com.oplus.subsys`。
+当时验证时模块安装后的 LSPosed 作用域：`com.oplus.onet`、`com.heytap.accessory`、`com.android.phone`、
+`com.oplus.nas`、`com.oplus.subsys`。当前仓库还包含设备空间本地详情页，需要加入
+`com.oplus.linker`（仅用于本地 UI 和电量缓存清理，不参与自动连接协议）。
 
 | 时间（2026-12-20） | 被改造端日志 / 状态 | 说明 |
 |---|---|---|
