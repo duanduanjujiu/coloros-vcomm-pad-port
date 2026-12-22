@@ -9,7 +9,11 @@ import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
 import android.net.Uri;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -48,6 +52,9 @@ final class HostDetail {
     private static final int GREEN = Color.rgb(71, 215, 155);
     private static final int AMBER = Color.rgb(245, 190, 75);
     private static final int GREY = Color.rgb(126, 126, 137);
+    private static final int RED = Color.rgb(255, 128, 128);
+    private static final int RED_STROKE = Color.rgb(103, 55, 61);
+    private static final int GREEN_DARK = Color.rgb(8, 43, 31);
 
     private static Handler main;
     private static WindowManager wm;
@@ -61,6 +68,15 @@ final class HostDetail {
     private static Switch autoSwitch;
     private static TextView autoHint;
     private static boolean binding;
+    private static TextView connectButton;
+    private static TextView disconnectButton;
+    private static TextView actionMessage;
+    private static boolean actionBusy;
+    private static int pageGen;
+    private static int connectAttempt;
+    private static boolean connectPending;
+    private static long connectPendingSince;
+    private static final String ACTION_HINT = "断开连接会同时关闭自动连接；自动关闭时点“立即连接”会重新开启它";
 
     private static final Runnable REFRESH = new Runnable() {
         @Override public void run() {
@@ -86,6 +102,8 @@ final class HostDetail {
 
     private static void showNow(Context c, String id) {
         dismissInternal();
+        pageGen++;
+        actionBusy = false;
         app = c;
         deviceId = id;
         wm = (WindowManager) c.getSystemService(Context.WINDOW_SERVICE);
@@ -148,6 +166,13 @@ final class HostDetail {
         channelValue = null;
         autoSwitch = null;
         autoHint = null;
+        connectButton = null;
+        disconnectButton = null;
+        actionMessage = null;
+        actionBusy = false;
+        connectPending = false;
+        connectAttempt++;
+        pageGen++;
     }
 
     private static View buildContent(Context c) {
@@ -232,6 +257,46 @@ final class HostDetail {
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         body.addView(statusCard, cardLp);
 
+        // Manual actions card
+        LinearLayout actionCard = card(c);
+        LinearLayout.LayoutParams actionLp = lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        actionLp.setMargins(0, dp(c, 16), 0, 0);
+        actionCard.addView(text(c, "连接操作", 20, TEXT, true),
+                lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout buttonRow = new LinearLayout(c);
+        buttonRow.setOrientation(LinearLayout.HORIZONTAL);
+        buttonRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams brLp = lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        brLp.setMargins(0, dp(c, 16), 0, 0);
+        connectButton = actionButton(c, "立即连接", true);
+        connectButton.setContentDescription("手动连接一加 13");
+        connectButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { requestManualConnect(); }
+        });
+        LinearLayout.LayoutParams cbLp = lp(0, dp(c, 50));
+        cbLp.weight = 1f;
+        cbLp.setMargins(0, 0, dp(c, 9), 0);
+        buttonRow.addView(connectButton, cbLp);
+        disconnectButton = actionButton(c, "断开连接", false);
+        disconnectButton.setContentDescription("手动断开一加 13 并关闭自动连接");
+        disconnectButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { requestManualDisconnect(); }
+        });
+        LinearLayout.LayoutParams dbLp = lp(0, dp(c, 50));
+        dbLp.weight = 1f;
+        dbLp.setMargins(dp(c, 9), 0, 0, 0);
+        buttonRow.addView(disconnectButton, dbLp);
+        actionCard.addView(buttonRow, brLp);
+        actionMessage = text(c, ACTION_HINT, 13, MUTED, false);
+        actionMessage.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        LinearLayout.LayoutParams amLp = lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        amLp.setMargins(0, dp(c, 14), 0, 0);
+        actionCard.addView(actionMessage, amLp);
+        body.addView(actionCard, actionLp);
+
         // Auto connect card
         LinearLayout autoCard = card(c);
         LinearLayout.LayoutParams autoLp = lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -289,14 +354,24 @@ final class HostDetail {
     private static void refreshNow() {
         if (root == null || app == null) return;
         int state = readDeviceState(app, deviceId);
-        boolean connected = state == 2;
-        boolean connecting = state == 1;
+        boolean connected = isSharingNetworkUp(app);
+        boolean carrierUp = !connected && isP2pCarrierUp();
+        boolean connecting = !connected && (carrierUp || state == 1);
         if (statusTitle != null) {
             if (connected) {
                 statusTitle.setText("已连接");
                 statusHint.setText("设备当前在线，通信共享已连接");
                 channelValue.setText("蓝牙 + Wi‑Fi 直连");
                 setDot(GREEN, app);
+            } else if (carrierUp) {
+                // Host Device Space turns green as soon as the OAF/DBR control session
+                // exists (and may join our P2P group), but the virtual cellular data
+                // call is not usable until ovnet has a validated IP. Show this clearly
+                // rather than claiming either fully connected or fully disconnected.
+                statusTitle.setText("连接中");
+                statusHint.setText("已建立 Wi‑Fi 直连，正在等待通信共享网络就绪…");
+                channelValue.setText("蓝牙 + Wi‑Fi 直连（协商中）");
+                setDot(AMBER, app);
             } else if (connecting) {
                 statusTitle.setText("连接中");
                 statusHint.setText("正在与一加 13 建立连接");
@@ -304,7 +379,10 @@ final class HostDetail {
                 setDot(AMBER, app);
             } else {
                 statusTitle.setText("未连接");
-                statusHint.setText("设备当前离线");
+                // The signal indicator can remain visible while only the virtual SIM is
+                // registered and the sharing data path is gone. Do not let that indicator
+                // imply a working communication-sharing link.
+                statusHint.setText("通信共享未连接；状态栏信号来自驻留的虚拟 SIM，可点“立即连接”重试");
                 channelValue.setText("—");
                 setDot(GREY, app);
             }
@@ -318,6 +396,140 @@ final class HostDetail {
         if (autoHint != null) {
             autoHint.setText(auto ? "已开启，连接可用时会自动连接" : "已关闭，不会自动连接此设备");
         }
+        if (connectPending && !actionBusy && actionMessage != null) {
+            long elapsed = System.currentTimeMillis() - connectPendingSince;
+            if (connected) {
+                connectPending = false;
+                actionMessage.setText("已连接一加 13，通信共享可用");
+            } else if (carrierUp) {
+                actionMessage.setText("已建立 Wi‑Fi 直连，正在等待通信共享网络…");
+                if (elapsed > 90000L) {
+                    connectPending = false;
+                    actionMessage.setText("直连已建立，但通信共享网络尚未就绪；可点“断开连接”后重试");
+                }
+            } else if (elapsed > 45000L) {
+                connectPending = false;
+                actionMessage.setText("暂未建立连接。请确认一加 13 已解锁亮屏、蓝牙和通信共享已开启后重试");
+            }
+        }
+        updateActionButtons(state, connected, carrierUp);
+    }
+
+    private static TextView actionButton(Context c, String label, boolean primary) {
+        TextView b = text(c, label, 16, primary ? GREEN_DARK : RED, true);
+        b.setGravity(Gravity.CENTER);
+        b.setClickable(true);
+        b.setFocusable(true);
+        b.setContentDescription(label);
+        GradientDrawable bg = round(primary ? GREEN : CARD_ALT, dp(c, 18));
+        if (!primary) bg.setStroke(Math.max(1, dp(c, 1)), RED_STROKE);
+        b.setBackground(bg);
+        return b;
+    }
+
+    private static void updateActionButtons(int state, boolean actuallyConnected, boolean carrierUp) {
+        if (connectButton != null) {
+            // Linker's cached deviceState can remain 2 after the P2P/ovnet link is gone.
+            // Base the action on the live network so the user can retry from "not found".
+            boolean canConnect = !actionBusy && !actuallyConnected && !carrierUp;
+            connectButton.setEnabled(canConnect);
+            connectButton.setAlpha(canConnect ? 1f : 0.38f);
+        }
+        if (disconnectButton != null) {
+            // state==2 can linger after the P2P link dropped; keep Disconnect available
+            // so the user can clear that stale logical connection before reconnecting.
+            boolean canDisconnect = !actionBusy && (actuallyConnected || carrierUp || state == 1 || state == 2);
+            disconnectButton.setEnabled(canDisconnect);
+            disconnectButton.setAlpha(canDisconnect ? 1f : 0.38f);
+        }
+    }
+
+    private static void requestManualConnect() {
+        if (root == null || app == null || actionBusy) return;
+        final int gen = pageGen;
+        final int attempt = ++connectAttempt;
+        actionBusy = true;
+        connectPending = false;
+        if (actionMessage != null) actionMessage.setText("正在查找一加 13 并请求连接…");
+        updateActionButtons(readDeviceState(app, deviceId), isSharingNetworkUp(app), isP2pCarrierUp());
+        final Context ctx = app;
+        Log.i(TAG, "UI manual connect requested");
+        boolean wasAuto = readAutoConnect(app);
+        if (!wasAuto) {
+            // The NAS cold-reconnect gate and the find-peer watchdog both follow the
+            // official auto-connect setting. A manual connect therefore explicitly
+            // resumes it while requesting the connection; it remains on afterwards
+            // until the user turns it off or presses the manual-disconnect button.
+            setAutoConnect(true);
+            binding = true;
+            if (autoSwitch != null) autoSwitch.setChecked(true);
+            binding = false;
+            if (autoHint != null) autoHint.setText("已开启，连接可用时会自动连接");
+            Log.i(TAG, "manual connect resumed auto-connect");
+        }
+        boolean resetStale = !isSharingNetworkUp(app) && !isP2pCarrierUp();
+        LinkerOnetControl.connect(ctx, resetStale, new LinkerOnetControl.Callback() {
+            @Override public void done(final boolean success, final String message) {
+                if (main != null) main.post(new Runnable() {
+                    @Override public void run() {
+                        if (main == null || gen != pageGen) return;
+                        actionBusy = false;
+                        if (attempt != connectAttempt) return;
+                        if (success) {
+                            // The SDK call returning only means that ONet accepted the request.
+                            // The status card keeps reading the real link and this message is
+                            // resolved by refreshNow() on success or after the timeout.
+                            connectPending = true;
+                            connectPendingSince = System.currentTimeMillis();
+                            if (actionMessage != null) {
+                                actionMessage.setText(wasAuto
+                                        ? "已向一加 13 发起连接，正在等待建立通信共享…"
+                                        : "已重新开启自动连接并发起连接，正在等待建立通信共享…");
+                            }
+                        } else if (actionMessage != null) {
+                            actionMessage.setText(message);
+                        }
+                        if (root != null && app != null) refreshNow();
+                    }
+                });
+            }
+        });
+    }
+
+    private static void requestManualDisconnect() {
+        if (root == null || app == null || actionBusy) return;
+        final int gen = pageGen;
+        actionBusy = true;
+        connectPending = false;
+        connectAttempt++;
+        // User explicitly asked: manual disconnect always turns auto-connect off.
+        setAutoConnect(false);
+        if (actionSwitchIfNeeded()) refreshNow();
+        if (actionMessage != null) actionMessage.setText("正在断开通信共享并关闭自动连接…");
+        updateActionButtons(readDeviceState(app, deviceId), isSharingNetworkUp(app), isP2pCarrierUp());
+        final Context ctx = app;
+        Log.i(TAG, "UI manual disconnect requested; auto-connect forced off");
+        LinkerOnetControl.disconnect(ctx, new LinkerOnetControl.Callback() {
+            @Override public void done(final boolean success, final String message) {
+                if (main != null) main.post(new Runnable() {
+                    @Override public void run() {
+                        if (main == null || gen != pageGen) return;
+                        actionBusy = false;
+                        if (actionMessage != null) actionMessage.setText(message);
+                        if (root != null && app != null) refreshNow();
+                    }
+                });
+            }
+        });
+    }
+
+    private static boolean actionSwitchIfNeeded() {
+        if (autoSwitch == null) return false;
+        if (!autoSwitch.isChecked()) return false;
+        binding = true;
+        autoSwitch.setChecked(false);
+        binding = false;
+        return true;
     }
 
     private static void setDot(int color, Context c) {
@@ -356,6 +568,53 @@ final class HostDetail {
             Log.w(TAG, "readAutoConnect failed", t);
             return true;
         }
+    }
+
+    /**
+     * The communication-sharing data path is the validated virtual-cellular network over
+     * ovnet plus its p2p0 carrier. Do not trust a stale Linker deviceState=2 on its own.
+     */
+    private static boolean isSharingNetworkUp(Context c) {
+        boolean inspected = false;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) c.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                inspected = true;
+                for (Network n : cm.getAllNetworks()) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+                    LinkProperties lp = cm.getLinkProperties(n);
+                    if (caps == null || lp == null) continue;
+                    String iface = lp.getInterfaceName();
+                    if (iface != null && iface.startsWith("ovnet")
+                            && caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "ConnectivityManager query failed " + t);
+        }
+        // Only when ConnectivityManager itself is unavailable may we approximate from
+        // the P2P carrier. An up p2p0 alone is NOT a working shared data connection:
+        // during DataReadyWait it has an IPv4 address while ovnet1 is still unconfigured.
+        if (!inspected) return isP2pCarrierUp();
+        return false;
+    }
+
+    private static boolean isP2pCarrierUp() {
+        try {
+            java.net.NetworkInterface p2p = java.net.NetworkInterface.getByName("p2p0");
+            if (p2p != null) {
+                for (java.util.Enumeration<java.net.InetAddress> e = p2p.getInetAddresses(); e.hasMoreElements(); ) {
+                    java.net.InetAddress a = e.nextElement();
+                    if (a instanceof java.net.Inet4Address && !a.isLoopbackAddress()) return true;
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "p2p0 query failed " + t);
+        }
+        return false;
     }
 
     private static void setAutoConnect(boolean enabled) {

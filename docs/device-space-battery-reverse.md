@@ -294,3 +294,248 @@ UI 图标同步；主机端行为以实际是否重连为准，`auto-connect` �
 - 详情页是本地覆盖层而非 Fragment，主 Activity 仍是 MyDevices；多窗口/分屏下覆盖层可能不按
   应用窗口裁剪，需继续打磨。没有实现实时主机电量、主机端开关图标同步、或从主机读回开关状态。
 - 排查细节（白名单、DB 读取、时序、日志命令）见 [troubleshooting.md](troubleshooting.md)。
+
+## 11. 手动连接 / 手动断开与 watchdog 自动重连（2026-12-22）
+
+### 11.1 详情页新增操作
+
+最终 APK 的 SHA-256 为 `facca1633244a511bc7ec3d5a373c956eed31f61ce933c9646140c64710acf07`（45509 B）。
+详情页在状态卡下新增「连接操作」卡片：
+
+- **立即连接**：如果自动连接当前关闭，先由用户这次点击明确把它打开（官方
+  `senseless_connection_switch=1`），因为冷重连所需的 watchdog 与 NAS P2P 资格门都遵守这个开关。
+  然后通过宿主 `com.oplus.linker` 的 `PluginLibManager.getPluginManager()`
+  取得 `PluginClassLoader`（插件键 `plugin-pcconnection`），再加载插件中的 ONet 类。
+  按主机的 ONet `modelId`（在 `LinkerOnetControl.HOST_MODEL_ID` 中填写）从
+  `OnetSdkWrapper.getCachedDevicesWithBundle()` 找到一加 13。
+  如果实际数据链路已经消失但 ONet 缓存仍报 `state=2`，先调用官方
+  `SenselessConnectionUtil.disConnectDevice(context, device, false)` 清掉陈旧的逻辑连接；
+  随后对刷新后的设备调用官方 `SenselessConnectionUtil.nearbyConnect(device)`。
+  这样保留了官方对 `setCurrentState(1)`、`onet.connect` 广播和 nearby 状态的处理。
+- **断开连接**：先强制把 `senseless_connection_switch` 写为 `0`、`isAutoConnect` 写为 `0`，
+  再调用同一个官方 `disConnectDevice` 断开 ONet/VirtualComm。这里第三个参数必须传 `true`：
+  它让官方 helper 无条件发送 `notify_main_disconnect_peer`（由 CastEngine 转成
+  `synergy_disconnect`）；传 `false` 只在目标仍位于缓存连接列表时才发送。因此手动断开后自动连接保持关闭，
+  不会像旧版本那样约 5 秒后又自己连回来。
+- 只有 `ConnectivityManager` 报告 `ovnet*` + `TRANSPORT_CELLULAR` + `NET_CAPABILITY_VALIDATED`
+  才显示绿色“已连接”。`p2p0` 的 IPv4 只用于区分灰色“未连接”和黄色“连接中”，不再单独当作已连接；
+  只有 `ConnectivityManager` 本身不可用时才回退到它。Linker DB 的 `deviceState=2` 在链路消失后
+  可能长期残留，也不能单独作为已连接依据。`p2p0 UP` 但尚未得到有效 `ovnet` 时显示“连接中：
+  已建立 Wi‑Fi 直连，正在等待通信共享网络就绪…”，因此不会在主机已变绿、实际数据网络未就绪时误报已连接。
+  状态栏的移动信号图标可能来自仍注册着的虚拟 SIM；页面“未连接”指通信共享数据链路不可用，
+  并在副标题中明确说明这一点。
+- 点“立即连接”后，SDK 返回仅表示请求已被 ONet 接收。界面先显示“已向一加 13 发起连接，
+  正在等待建立通信共享…”；如果自动连接原本关闭，则提示“已重新开启自动连接并发起连接”。
+  检测到 P2P 载波但还没有有效共享网络时持续显示上面的黄色“连接中”，不会在 12 秒时误报失败；
+  45 秒无任何链路才提示超时，P2P 已建立但 90 秒仍无共享网络则提示数据网络尚未就绪。
+
+源码：`lsposed-module/src/com/mcode/onetfeat/HostDetail.java`（界面与联动）、
+新增的 `LinkerOnetControl.java`（插件类装载、设备匹配、官方连接/断开调用）。
+
+### 11.2 自动连接关不掉的根因：模块自己的 find-peer watchdog
+
+旧版 `Hook.hookSubsysFindPeerLoop` 在 `com.oplus.subsys` 中每 4 秒无条件调用
+`VirtualCommManager.requestFindPeer()`。该轮询不经过 ONet 的 Senseless 自动连接判定，
+会重新拉起 OAF / VirtualComm 会话。实测（2026-12-22 15:18）：
+
+1. 在详情页点“断开连接”，`GET_secure senseless_connection_switch` 已为 `0`；
+2. 约 5 秒后 `VirtualCommService2: onTransportConnected`、`VirtualDataSlave` 进入
+   `CtrlReadyState → ShareConfirmState`，说明链路是模块轮询重新拉起的，不是设置没写进去。
+
+修正：`Hook.autoConnectSetting()` 读取官方 AppSettings provider；watchdog 在开关为 `0` 时
+只记录 `findPeer watchdog paused (auto off)` 并跳过本次 `requestFindPeer()`，为 `1` 时恢复原有轮询。
+provider 读取失败时按官方默认开启处理，保持原有行为。
+
+验证记录：
+
+| 时间 / 操作 | 观察 |
+|---|---|
+| 15:19:57，自动连接关 | `com.oplus.subsys` 日志连续出现 `findPeer watchdog paused (auto off)`；至 15:24 仍 `p2p0 DOWN`、无 `ovnet` 地址 |
+| 15:24，手动点开关开启 | `GET_secure=1`；ONet `SenselessConnectionManager.A args=[1, true] cached=true`；watchdog 恢复 `findPeer triggered` |
+| 15:27，自动连接开时点“断开连接” | `GET_secure=0`；ONet `A args=[0, true] cached=false`；`synergy_device.deviceState=0`、`isAutoConnect=0`；watchdog 重新暂停 |
+| 重装模块并重启 Linker | 自动连接仍为 `0`；页面显示已关闭，不再自动重连 |
+
+这只是门控了模块自己的轮询。ONet 自身广播驱动的重连仍受官方 `senseless_connection_switch` 控制；
+开关为 `0` 时会看到 ONet 的 `track_senseless switch state off` 路径。
+此外 ONet DBR 的 `ConsumerDataAgent` 失败自动重试（`dbrScheduleRetry`）也是模块的自动重连辅助，
+现在同样受该开关门控；否则关闭数据通道引发的 DBR 失败会重新 attach OAF 控制会话。
+
+### 11.3 真正阻断冷重连的环节：NAS 的 `W[]` 资格门没有发 P2P 请求
+
+此前只盯着 ONet 的 OAF `-1110/-1102` 日志是误判，这些是连接过程中的错误清理/重试噪音。
+从 Find N 拉取**实际运行**的 `/system_ext/app/NetworkAssistSys/NetworkAssistSys.apk`
+（SHA-256 `fb0072ddbe3d0af83ea17fc7246cda14165ff9f3790ec9b6a1389dbe0cefffa0`）反编译后，
+确认当前 NAS 没有 `P2pEnablerSlave` 这个类；真正实现位于
+`com.oplus.nas.data.virtualdata.slave.channel.P2pChannelSlave`。注意工作区旧的
+`nas_smali1` 是另一版实现，不能按它定位运行时类。
+
+调用链：
+
+```
+VirtualDataSlave$ShareConfirmWaitState.reconnectCheck()
+  -> getReConnectEnable() = localConfig.a() && remoteConfig.a() && any(W[0..1])
+  -> true : channel.b.l(1) -> o7.b.g(1) -> P2pChannelSlave.requireChannel()
+            -> enableP2p() -> TelephonyImpl.enableWifiP2PByVirtualcomm(true)
+            -> Wi-Fi P2P GroupCreatedState (DIRECT-...-OPPO Find N)
+  -> false: DataChannelSlave.k(false) -> releaseChannel(false)，根本不调用 requireChannel()
+```
+
+冷断开一段时间后，局部/远端分享配置都还是启用、亮屏也正常，但记录待处理数据呼叫资格的
+`W[]` 仍是 false（只有收到主机 setup-data-call 请求等路径才置 true）。于是进入
+`ShareConfirmWaitState` 后立即 `reconnectAction:false → releaseChannel`，从未发出 P2P 启用请求。
+
+模块修正：在 `hookNasBtFallback` 中对真实运行类 `VirtualDataSlave$ShareConfirmWaitState`
+的 `getReConnectEnable()` 挂钩；仅当官方自动连接设置为开时，允许进入 OEM 自己的重连分支。
+其余本地/远端配置、屏幕状态和实际 P2P 创建/入组仍由原厂代码执行；自动连接关闭时该门控不生效。
+由于手动“立即连接”在自动关闭时会显式打开官方开关，它同样能经过这个门控；手动“断开连接”随后
+强制关闭官方开关，门控和 watchdog 都停止干预。
+
+### 11.4 最终生产构建的验证（2026-12-22 16:19–16:21）
+
+| 操作 | 证据 |
+|---|---|
+| 初始自动关、`p2p0 DOWN` | `GET_secure=0`；手动点“立即连接”（详情页约坐标 543,1158） |
+| 点击后 3 秒 | UI：“已重新开启自动连接并发起连接，正在等待建立通信共享…”；自动开关绿开；`GET_secure=1` |
+| 点击后约 21 秒 | `onetfeat-detail: manual connect -> SenselessConnectionUtil.nearbyConnect`；ONet `A args=[1,true] cached=true`；模块日志 `cold reconnect allowed into P2P setup (auto on)` |
+| 16:19:53 | `VirtualDataSlave: reconnectAction:true`；`P2pChannelSlave: enableP2p return 0`（`enableWifiP2PByVirtualcomm(true)` 返回成功） |
+| 16:19:57 | `VirtualDataSlave: DataReadyState → DataReadyWaitState`；Find N `p2p0 UP 192.168.49.1/24`，`dumpsys wifip2p`: `GroupCreatedState`，组名 `DIRECT-qG-OPPO Find N` |
+| 同一时刻只读检查主机 | 一加 13 `p2p0 UP 192.168.49.100/24`、同为 `GroupCreatedState` 且 `mGroup network: DIRECT-qG-OPPO Find N`；Find N `P2pConnecter.getmP2pGoHasClient return true`；VirtualComm 状态升级到 `34,0`（BLE+P2P）。主机设备空间把 Find N 显示为“已连接” |
+| 详情页此时状态 | 黄色“连接中”，提示“已建立 Wi‑Fi 直连，正在等待通信共享网络就绪…”，通道“蓝牙 + Wi‑Fi 直连（协商中）”；按钮“立即连接”禁用、“断开连接”可用。截图见下 |
+| 16:20:51 点“断开连接” | `GET_secure=0`；`deviceState=0`、`isAutoConnect=0`；Find N 与主机均 `p2p0 DOWN`、`curState=InactiveState`、`mGroup null`；之后至少 30 秒未自行重连。详见下表与截图 |
+
+真实 P2P 链路下的手动断开（SHA-256 `16a9f431…bc9109` 已验证；后续 `9b0d58c2…a01f41`
+保留同样行为，并补上无条件主机通知与 DBR 重试门控）：
+
+```text
+Find N: setting=Bundle[{value=0}], p2p0 DOWN, ovnet1 link-local only
+Host  : p2p0 DOWN (was 192.168.49.100/24), curState=InactiveState, mGroup null
+Linker DB: deviceState=0, isAutoConnect=0
+```
+
+截图为 `docs/images/device-space-oneplus13-manual-controls.png`（断开后自动连接关闭）与
+`docs/images/device-space-oneplus13-connecting.png`（手动连接后 P2P 已组网、等待共享数据网络）。
+状态栏移动信号仍可能来自驻留虚拟 SIM，页面只以真实 `ovnet` 是否 validated 显示绿色“已连接”。
+
+### 11.5 当时存在的边界（已由 11.8 的槽位映射修复）
+
+手动连接已能完成 ONet/OAF 建链、DBR hello、虚拟 Wi‑Fi P2P 组创建，并让主机实际加入同一组。
+但截至断开前，Find N 的 `ovnet1` 只有 link-local IPv6，没有 IPv4，也没有
+`NetworkAgentInfo(ovnet)`，既不是 VALIDATED；`VirtualDataSlave` 停在 `DataReadyWaitState`。日志显示
+`DmtpClientSlave: sendToMasterNetworkInfoRequest` 已发出且 `rsp return 0`，但主机没有下发
+`recvMasterNetworkInfoUpdate`。因此**尚未验证最终互联网共享数据面通过**，详情页必须显示黄色
+“连接中”而不是绿色“已连接”。主机设备空间在只有控制通道/P2P 时已显示绿点“已连接”，这就是
+两台设备显示不一致的原因；模块不能把该绿点当作数据面可用证据。
+
+下一步需要在真实主机会话上确认通信共享的数据呼叫/网络信息下发（或主机侧共享开关状态），
+再验证 `ovnet` 获得 IPv4、`VALIDATED` 且详情页转为绿色“已连接”。本轮已正向验证：
+手动点“立即连接”能重新开启自动连接、经官方入口建立 OAF/DBR、真正创建 Wi‑Fi P2P 组并由主机入组；
+手动“断开连接”能拆除两台的 P2P 并保持自动连接关闭。
+
+### 11.6 中间判断（16:23–16:29，已被 11.7 更正）
+
+一加 13 的绿点并不等价于数据面可用，也不一定实时跟随 P2P：
+
+- Find N 手动断开后，本机 `senseless_connection_switch=0`、`p2p0 DOWN`、无 `ovnet` IPv4；
+  一加 13 也 `p2p0 DOWN / InactiveState / mGroup null`，但主机 UI 卡片仍为绿点“已连接”。
+- 改进为 `disConnectDevice(..., true)` 后，主机 PTC 日志确实记录了目标 accessory
+  `ACCESSORY_DISCONNECTED`，但 2–3 秒后又出现新的 `ACCESSORY_CONNECTED`（不同 accessoryId）。
+  即使重启 Find N 的 ONet 进程强制断开旧 accessory，主机也会新建另一条 OAF 控制会话；主机 UI 仍绿。
+- 最终 `9b0d58c2…a01f41` 中又把模块 DBR 失败重试按自动开关门控，并在断开时无条件发送通知；
+  实测两台 P2P 再次拆除、主机旧 accessory 断开，但主机随后仍自动 attach 新 OAF；
+  UI 继续显示绿点。该 UI 绿点的刷新/清除由主机侧 `com.heytap.accessory`、PTC 与其 MyDevices 决定。
+
+按本项目约束，主机只做只读 ADB 检查，不在主机安装模块、改设置或重启其应用，所以这一侧状态
+不能由 Find N 模块可靠修正。详情页必须保持真实：没有 validated `ovnet` 时显示“未连接/连接中”，
+不能为了和主机绿点一致而伪报已连接。要消除主机残留绿点，需要在主机上手动刷新/重进设备空间、
+关闭其自动连接或由主机侧修复状态回收。
+
+### 11.7 更正：残留来自 Find N 的第二条 ONet 自动连接路径，已在模块内关闭（16:35–16:42）
+
+用户实验：手动关闭 Find N 蓝牙后，一加 13 立即显示未连接。这说明 11.6 的“主机侧纯缓存残留”
+结论不完整——手动断开后 Find N 仍有一条可重建的 OAF/蓝牙控制通道，必须从本机侧彻底清掉。
+
+对照 ONet 日志定位到准确机制：
+
+1. 手动断开后 `SenselessConnectionManager` 已明确记录
+   `track_senseless switch state off,Don't do senseless connect.`，说明 ONet 的 Senseless 自动开关
+   确实已关闭。
+2. 但同一时刻 `ONetIdentifyKeyManager` 的 near-by/identify-key 广播路径仍调用
+   `ONetLinkManager.y0(LinkRequest)`，生成 `mRequestType=0` 的新连接请求并 `doConnect`。
+   它绕过 Senseless 开关，重新走蓝牙配对/OAF，主机随即再次变绿。
+3. 仅调用官方 `disConnectDevice` 只拆了 P2P/数据通道；即使加上 `cancelConnect`、
+   `OnetSdkWrapper.disconnect(isActive=true,isBlacklist=true)` 和 nearby-disconnect 状态，
+   1–3 秒后上述第二条路径仍会重新发起连接。
+
+最终修正：在 `Hook.hookOnetAutoConnect` 中挂钩 `ONetLinkManager.y0`，读取内部 LinkRequest
+字段 `b`（请求类型）。当官方自动连接为 `0` 且 `mRequestType==0`（自动连接请求）时直接丢弃；
+`mRequestType==1`（断开请求）及自动连接为 `1` 时的显式连接全部放行。于是：
+
+- 自动关闭时，不再有任何自动重新 attach OAF 的请求；模块日志反复出现
+  `onetfeat-autoconnect: blocked automatic ONet connect (auto off)`。
+- 手动“立即连接”会先显式开启自动连接，所以请求正常放行并能建立 P2P、主机入组。
+- 手动断开时 `LinkerOnetControl.disconnect` 现同时执行：官方 `disConnectDevice(..., true)`、
+  `cancelConnect`、直接 `OnetSdkWrapper.disconnect`（active+blacklist）、
+  `SenselessConnectManager.disconnect(..., true)`、`setNearbyDisConnect(true)`。
+  `Hook.dbrScheduleRetry` 的失败重试同样按开关暂停，避免模块自己的 DBR 重试重建控制通道。
+
+该阶段生产构建 `04745663…e2c02` 实测（蓝牙保持开启，自动连接从关闭开始）：
+
+| 步骤 | 结果 |
+|---|---|
+| Find N 详情页点“立即连接”（16:41:32 左右） | 自动开关重新开启；P2P `GroupCreatedState`，Find N `p2p0 UP 192.168.49.1/24`，主机 `p2p0 UP 192.168.49.100/24`；主机卡片已连接 |
+| Find N 点“断开连接”（16:41:59） | `setting=0`；两机 `p2p0 DOWN`；主机 PTC 日志两个 accessory（30653、14757）均 `ACCESSORY_DISCONNECTED` |
+| 断开后持续观察至 16:42:50 | Find N `p2p0 DOWN`、无 `ovnet`；一加 13 `p2p0 DOWN`；主机设备空间显示蓝点 **“可连接”**，不再是绿点“已连接” |
+| Find N Xposed 日志 | 断开后多次 `blocked automatic ONet connect (auto off)`；无新增自动 `doConnect` |
+
+这证明手动断开现在同时清理了数据通道与残留在 ONet 内的第二条自动连接路径，且不依赖用户关闭蓝牙。
+最终截图：`docs/images/device-space-after-manual-disconnect-host.png`（主机显示“可连接”）与
+`docs/images/device-space-oneplus13-manual-controls.png`（Find N 显示未连接、自动连接关）。
+数据面当时仍停在主机未下发网络信息的问题，随后由 11.8 的槽位映射修复。
+
+### 11.8 完整通信共享数据面修复：主机默认数据 SIM 槽位映射到虚拟 SIM（16:50–16:56）
+
+用户指出此前类似问题的原因：Find N 请求的 SIM 不是主机默认数据 SIM。实际 DTMP 日志证实了
+这不是主机不下发，而是 Find N 收到主机 DDS 更新后没有在本地启用正确的虚拟 SIM：
+
+```text
+recvMasterPrimarySlotUpdate 0 return true
+recvMasterDefaultDataSubIdChange 0,1
+get local subids: [-1]
+```
+
+主机默认数据 SIM 在主机侧 `slotId=0`（`mActiveDataSubId=1`、`multi_sim_data_call=1`）；
+Find N 的移植虚拟 SIM 实际为 `simSlotIndex=1, subId=1`（`dumpsys isub` 确认）。
+旧的 hook 只把 `MasterSlaveNetworkInfoUpdate.getSlotId()` 非 1 映射为 1；但更早的
+`DmtpClientSlave.recvMasterDefaultDataSubIdChange` 先调用
+`SubscriptionManager.getSubId(主机slotId=0)`，Find N 本地返回 `[-1]`，于是没有调用
+`setDefaultDataSubId`；`PrimarySlotUpdate` 也把 Find N 的
+`oplus_customize_multi_sim_network_primary_slot` 写为 0。结果虚拟电话默认数据订阅读不到有效 SIM，
+`mActiveDataSubId=-1`，主机的 `MasterSlaveNetworkInfoUpdate` 即使能解析也被 `slot mismatch`
+拒绝，`DataReadyWaitState` 永不进入 `DataShareState`。
+
+最终修复（`Hook.hookNasCtrlChannel`）：
+
+- 保留 `MasterSlaveNetworkInfoUpdate.getSlotId` 的非 1→1 映射；
+- 新增 `MasterSlaveDefaultDataSubIdUpdate.getSlotId` 与 `MasterSlavePrimarySlotUpdate.getSlotId`
+  同样映射到本机虚拟 SIM 槽位 1；
+- 不改主机、不改虚拟 SIM 的 subId，仅修正宿主发来的槽位编号在本机的语义。
+
+最终生产构建 `facca163…acf07`（45509 B，已安装 Find N）实测：
+
+| 检查 | 结果 |
+|---|---|
+| 修改前 | `get local subids: [-1]`；Find N `multi_sim_data_call=-1`、`defaultDataSubId=-1`、`mActiveDataSubId=-1`，`ovnet1` 无 IPv4，DataReadyWait |
+| 槽位映射后、手动重连后 | `multi_sim_data_call=1`、`oplus_customize_multi_sim_network_primary_slot=1`、`mActiveDataSubId=1`；虚拟 SIM `simSlotIndex=1, subId=1` |
+| 接口与路由 | Find N `p2p0 UP 192.168.49.1/24` 且有 `192.168.250.254/32`；`ovnet1` 有 `192.168.250.254/24`；`table ovnet1: default via 192.168.49.100 dev p2p0 src 192.168.250.254 mtu 1400` |
+| Android 网络状态 | Find N `dumpsys connectivity`: `NetworkAgentInfo … ni{MOBILE[NR] CONNECTED extra: ovnet}`，策略含 `VALIDATED / IS_VALIDATED`，`lastValidated` 非零；`mDataConnectionState=2`（虚拟 SIM 槽位 1） |
+| 主机侧 | 一加 13 `p2p0 UP 192.168.49.100/24`，与 Find N 同组 `DIRECT-qG-OPPO Find N`；主机通信共享已实际工作 |
+| 详情页 | 绿色圆点“已连接”，“设备当前在线，通信共享已连接”，通道“蓝牙 + Wi‑Fi 直连”，自动连接开启；截图 `docs/images/device-space-oneplus13-connected.png` |
+| 完整成功后再手动断开 | `setting=0`；Find N `p2p0 DOWN`、`ovnet1` 仅剩 link-local IPv6、无 IPv4；虚拟 SIM `mActiveDataSubId=-1`、`mDataConnectionState=-1/0`；无 `NetworkAgentInfo(ovnet)`；主机 `p2p0 DOWN`、设备空间显示蓝点“可连接” |
+
+最终截图：`docs/images/host-device-space-connected.png`（主机已连接）、
+`docs/images/device-space-oneplus13-connected.png`（Find N 详情页已连接）、
+`docs/images/device-space-after-manual-disconnect-host.png`（断开后主机可连接）。
+
+证据边界：Android 已将 `ovnet1` 标为 CONNECTED + VALIDATED，到主机 P2P 网关 `192.168.49.100`
+的 ICMP 收发正常（2/2）。用 `curl --interface ovnet1/源地址` 强制绑定外网 HTTP 超时，
+因此不把“任意站点 HTTP 下载”写成已验证；跨主机访问与系统验证通过是本次完整通信共享的实测结论。

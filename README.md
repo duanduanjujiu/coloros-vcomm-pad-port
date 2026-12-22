@@ -33,9 +33,12 @@ ONet 平板角色）移植到一台已 Root 的 ColorOS 14 手机上的非官方
 - 设备空间兼容：清除并拦截主机遗留的 82%/充电中缓存，避免显示错误电量；ColorOS 17 的实时电量
   只通过新 PTC 数据总线发给 PTC 平板，本移植端无法接收，因此直接隐藏电量。不再把主机强制
   改写成手机类型，因为那条详情路由依赖 Find N 上没有的 `com.oplus.padconnect`。点击「一加 13」
-  卡片改为打开 **Find N 本地详情页**：实时显示已连接／连接中／未连接与连接通道，并提供
-  「自动连接」开关（写入官方 `senseless_connection_switch` 设置并同步 `isAutoConnect` 属性）。
-  详见 [docs/device-space-battery-reverse.md](docs/device-space-battery-reverse.md)。
+  卡片改为打开 **Find N 本地详情页**：按真实共享链路显示状态，提供「立即连接」「断开连接」
+  与「自动连接」开关。手动断开同时强制关闭自动连接；模块的 find-peer watchdog 也遵守该开关，
+  修复了关闭自动连接后仍被模块轮询拉回的问题。自动关闭时点「立即连接」会重新开启自动连接，
+  经官方 ONet 入口并补齐 NAS 冷重连资格门，已实测能创建 Wi‑Fi P2P 组并由主机入组；主机尚未
+  下发共享数据网络，所以详情页在 `ovnet` 未 VALIDATED 前显示黄色“连接中”。详见
+  [docs/device-space-battery-reverse.md](docs/device-space-battery-reverse.md) 第 11 节。
 
 ## 一次性配置
 
@@ -63,6 +66,15 @@ private static final String TABLET_DVD_MARKER = "REPLACE_WITH_TABLET_MARKER"; //
 
 - 让被改造端只接受主机的连接（`allowConnect` / `d1` 白名单）；
 - 拒绝真实平板（例如你家里已有的平板）的 ONet 连接，避免被改造端连错设备。
+
+另在 `lsposed-module/src/com/mcode/onetfeat/LinkerOnetControl.java` 填入同一主机标识：
+
+```java
+private static final String HOST_DVD_SUFFIX = "REPLACE_WITH_HOST_DVD_SUFFIX"; // 与 Hook.java 的后 4 位一致
+private static final String HOST_MODEL_ID = "REPLACE_WITH_HOST_MODEL_ID";   // 主机 ONetDevice.getModelId()
+```
+
+手动连接按型号查询 ONet 缓存中的主机，再用 DVD 后缀确认目标；手动断开写回的是详情页当前设备 ID。
 
 ### 3. 构建并安装 LSPosed 模块
 
@@ -176,9 +188,15 @@ logcat -d -v time -s VirtualCommServiceLoader VirtualCommService2 | tail -15
   调试完请恢复为 `false`。
 - **设备空间电量与详情**：C17 主机官方电量同步走 PTC `DataBusPublisher`，C14 的旧 ONet DBS
   收不到，故采用“隐藏电量”而不是伪造读数。「一加 13」详情页由本项目模块在 `com.oplus.linker`
-  主进程本地绘制，不依赖 Find N 缺失的 `com.oplus.padconnect`，也不改主机。自动连接开关会写入
-  Find N 的官方 `senseless_connection_switch` 设置并同步本地 `isAutoConnect` 属性；没有验证主机
-  UI 上该开关图标是否同步变化。仓库不包含或分发任何厂商 APK。
+  主进程本地绘制，不依赖 Find N 缺失的 `com.oplus.padconnect`，也不改主机。详情页的「立即连接」
+  「断开连接」经插件 ClassLoader 调用官方 ONet/VirtualComm 入口；手动断开写
+  `senseless_connection_switch=0` 并同步 `isAutoConnect=0`，watchdog 在开关关闭时暂停。
+  已正向验证手动连接能重新组网并由主机入组、手动断开能拆网；最终版还拦截自动关闭时 ONet
+  identify-key 路径绕过 Senseless 开关发起的自动连接，并同步清理 OAF/DBR，主机设备空间实测
+  从绿点“已连接”变为蓝点“可连接”。还补齐了主机默认数据 SIM 槽位到虚拟 SIM 槽位的映射：
+  主机 `slot0/subId1` → Find N 虚拟 SIM `slot1/subId1`，`mActiveDataSubId=1`，`ovnet1` 获得
+  `192.168.250.254/24` 并通过 Android CONNECTED/VALIDATED，详情页真实显示绿色“已连接”。
+  仓库不包含或分发任何厂商 APK。
 - 原生 DFS 文件跨设备访问尝试因 C17 服务端依赖 PTC CoreService 而失败，未把失败实验代码并入
   发布模块；记录见 [docs/dfs-port-attempt.md](docs/dfs-port-attempt.md)。
 

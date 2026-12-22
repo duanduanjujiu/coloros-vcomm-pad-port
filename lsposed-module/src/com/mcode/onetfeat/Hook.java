@@ -41,8 +41,33 @@ public class Hook implements IXposedHookLoadPackage {
         return null;
     }
 
+    private static int autoConnectSetting() {
+        try {
+            Object c = dbrContext();
+            if (!(c instanceof android.content.Context)) return 1;
+            android.content.Context ctx = (android.content.Context) c;
+            android.os.Bundle in = new android.os.Bundle();
+            android.os.Bundle out = ctx.getContentResolver().call(
+                    android.net.Uri.parse("content://com.oplus.appplatform.settings/secure"),
+                    "GET_secure", "senseless_connection_switch", in);
+            if (out == null) return 1;
+            String v = out.getString("value");
+            if (v == null || v.length() == 0) return 1;
+            return Integer.parseInt(v) == 0 ? 0 : 1;
+        } catch (Throwable t) {
+            return 1;
+        }
+    }
+
     private static void dbrScheduleRetry(final ClassLoader cl, final Object info, final Object listener, final String why) {
         if (info == null || listener == null) return;
+        // The DBR/OAF data channel is also a control path the host treats as "connected".
+        // Its retry must obey the same switch as the watchdog; otherwise closing the data
+        // channel on manual disconnect triggers this retry and re-attaches OAF.
+        if (autoConnectSetting() == 0) {
+            if (dbrRetryLogs++ < 60) XposedBridge.log("onetfeat: DBR retry paused (auto off)");
+            return;
+        }
         final int waitMs;
         final int epoch;
         synchronized (DBR_LOCK) {
@@ -69,11 +94,12 @@ public class Hook implements IXposedHookLoadPackage {
                     }
                     try {
                         Object ctx = dbrContext();
-                        if (ctx == null) {
-                            XposedBridge.log("onetfeat: DBR retry context null");
-                            return;
-                        }
-                        Class<?> cda = XposedHelpers.findClass("com.oplus.onet.datachannel.oaf.ConsumerDataAgent", cl);
+                                if (ctx == null) {
+                                    XposedBridge.log("onetfeat: DBR retry context null");
+                                    return;
+                                }
+                                if (autoConnectSetting() == 0) return;
+                                Class<?> cda = XposedHelpers.findClass("com.oplus.onet.datachannel.oaf.ConsumerDataAgent", cl);
                         Class<?> infoCls = Class.forName("com.oplus.sdp.r8.c", false, cl);
                         Class<?> listenerCls = Class.forName("com.oplus.sdp.s8.d", false, cl);
                         java.lang.reflect.Method m = null;
@@ -565,6 +591,16 @@ public class Hook implements IXposedHookLoadPackage {
                             Class<?> vcm = lpparam.classLoader.loadClass("com.oplus.virtualcomm.common.VirtualCommManager");
                             Object inst = vcm.getMethod("getInstance").invoke(null);
                             if (inst == null) continue;
+                            // This watchdog previously bypassed ONet's auto-connect switch and
+                            // rebuilt the OAF/VirtualComm transport seconds after a manual
+                            // disconnect. Honor the switch; manual connect uses the ONet SDK
+                            // path and does not depend on this polling loop.
+                            if (autoConnectSetting() == 0) {
+                                if (autoConnectLogs++ < 40) {
+                                    XposedBridge.log("onetfeat-autoconnect: findPeer watchdog paused (auto off)");
+                                }
+                                continue;
+                            }
                             inst.getClass().getMethod("requestFindPeer").invoke(inst);
                             if (ok++ < 3) XposedBridge.log("onetfeat: findPeer triggered #" + ok);
                         } catch (Throwable ignore) {}
@@ -749,6 +785,32 @@ public class Hook implements IXposedHookLoadPackage {
             });
             XposedBridge.log("onetfeat: nas NetworkInfoUpdate slot hook installed");
         } catch (Throwable t) { XposedBridge.log("onetfeat: nas slot hook fail " + t); }
+        // The host's default data SIM is on its slot 0, but this ported virtual SIM
+        // lives on Find N slot 1 (subId 1). DmtpClientSlave uses the incoming slotId to
+        // call SubscriptionManager.getSubId(slotId); without remapping, the host's
+        // DefaultDataSubIdUpdate(slot=0, subId=1) yields getSubId(0)=[-1], so the
+        // virtual phone never adopts its default data subscription and later cannot
+        // provision the shared data call. PrimarySlotUpdate likewise wrote host slot 0
+        // to Find N's primary-slot setting. Remap both to the local virtual slot.
+        for (final String cn : new String[]{
+                "com.oplus.nas.data.virtualdata.proto.OplusDataShareMsg$MasterSlaveDefaultDataSubIdUpdate",
+                "com.oplus.nas.data.virtualdata.proto.OplusDataShareMsg$MasterSlavePrimarySlotUpdate"}) {
+            try {
+                final Class<?> msg = XposedHelpers.findClass(cn, lpparam.classLoader);
+                XposedBridge.hookAllMethods(msg, "getSlotId", new XC_MethodHook() {
+                    @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        Object r = param.getResult();
+                        if (r instanceof Integer && ((Integer) r) != 1) {
+                            if (nasSlotLog++ < 30) {
+                                XposedBridge.log("onetfeat: " + msg.getSimpleName() + ".slotId " + r + " -> 1");
+                            }
+                            param.setResult(1);
+                        }
+                    }
+                });
+                XposedBridge.log("onetfeat: " + msg.getSimpleName() + " slot hook installed");
+            } catch (Throwable t) { XposedBridge.log("onetfeat: slot hook fail " + cn + " " + t); }
+        }
     }
 
     // ===== NAS BT(vnet) fallback compatibility for ROMs without IOplusNetworkCmdService.createTunDev =====
@@ -853,7 +915,33 @@ public class Hook implements IXposedHookLoadPackage {
             });
             XposedBridge.log("onetfeat: nas P2P screen-off keepalive installed");
         } catch (Throwable t) { XposedBridge.log("onetfeat: nas P2P screen-off keepalive fail " + t); }
+        // Cold reconnect after the virtual data session was idle: Find N reaches
+        // ShareConfirmWaitState and both share configs are enabled, but the per-slot
+        // pending-data-call array W[] is still false. reconnectCheck() then takes its
+        // give-up branch (releaseChannel) and never calls P2pChannelSlave.requireChannel(),
+        // so enableWifiP2PByVirtualcomm(true) is never issued and no P2P GO is created.
+        // Only while auto-connect is enabled, let the state take its normal reconnect
+        // branch. The OEM code still checks local+remote config and screen state, and
+        // creates the actual group through TelephonyImpl. With auto-connect off the
+        // watchdog is paused and this gate is inactive, so manual disconnect stays off.
+        try {
+            final Class<?> scw = XposedHelpers.findClass(
+                    "com.oplus.nas.data.virtualdata.slave.VirtualDataSlave$ShareConfirmWaitState", cl);
+            XposedBridge.hookAllMethods(scw, "getReConnectEnable", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    if (autoConnectSetting() != 0) {
+                        param.setResult(Boolean.TRUE);
+                        if (p2pReconnectGateLogs++ < 12) {
+                            XposedBridge.log("onetfeat: cold reconnect allowed into P2P setup (auto on)");
+                        }
+                    }
+                }
+            });
+            XposedBridge.log("onetfeat: NAS cold-reconnect P2P gate installed");
+        } catch (Throwable t) { XposedBridge.log("onetfeat: cold-reconnect P2P gate fail " + t); }
     }
+
+    private static int p2pReconnectGateLogs = 0;
 
     // ===== ColorOS 14 Device Space compatibility for a ColorOS 17 phone host =====
     // Real-time host battery is PTC-only on the ColorOS 17 host. Hide the stale legacy
@@ -1125,6 +1213,59 @@ public class Hook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log("onetfeat: onet ONetDevice hook failed: " + t);
         }
+        hookOnetAutoConnect(lpparam);
         hookOnetDbr(lpparam);
+    }
+
+    // Keep the transient auto-connect setting observable while diagnosing/validating the
+    // detail-page switch. ONet caches senseless_connection_switch in SenselessConnectionManager.l.
+    private static int autoConnectLogs = 0;
+    private void hookOnetAutoConnect(final LoadPackageParam lpparam) {
+        try {
+            final Class<?> scm = XposedHelpers.findClass(
+                    "com.oplus.onet.senseless.SenselessConnectionManager", lpparam.classLoader);
+            XposedBridge.hookAllMethods(scm, "A", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        if (autoConnectLogs++ > 40) return;
+                        java.lang.reflect.Field f = param.thisObject.getClass().getDeclaredField("l");
+                        f.setAccessible(true);
+                        boolean field = f.getBoolean(param.thisObject);
+                        XposedBridge.log("onetfeat-autoconnect: A args="
+                                + java.util.Arrays.toString(param.args) + " cached=" + field);
+                    } catch (Throwable t) {
+                        if (autoConnectLogs++ < 5) XposedBridge.log("onetfeat-autoconnect: read state fail " + t);
+                    }
+                }
+            });
+            XposedBridge.log("onetfeat-autoconnect: ONet switch diagnostics hooked");
+            // ONet has a second advertisement path (identify-key / nearby insecure) which
+            // still submits LinkRequest{mRequestType=0} when SenselessConnectionManager
+            // reports "switch state off". That re-opened OAF over Bluetooth after manual
+            // disconnect and kept the host card green. Block new automatic connect requests
+            // in ONetLinkManager while the official switch is off. Requests with
+            // mRequestType=1 (disconnect) and all requests while the switch is on are left
+            // untouched, so explicit connect and manual teardown still work.
+            final Class<?> lm = XposedHelpers.findClass("com.oplus.onet.link.ONetLinkManager", lpparam.classLoader);
+            XposedBridge.hookAllMethods(lm, "y0", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        if (param.args == null || param.args.length != 1 || param.args[0] == null) return;
+                        java.lang.reflect.Field bf = param.args[0].getClass().getDeclaredField("b");
+                        bf.setAccessible(true);
+                        byte type = bf.getByte(param.args[0]);
+                        if (type == 0 && autoConnectSetting() == 0) {
+                            param.setResult(null);
+                            if (p2pReconnectGateLogs++ < 24) {
+                                XposedBridge.log("onetfeat-autoconnect: blocked automatic ONet connect (auto off)");
+                            }
+                        }
+                    } catch (Throwable ignore) {}
+                }
+            });
+            XposedBridge.log("onetfeat-autoconnect: automatic ONet request gate installed");
+        } catch (Throwable t) {
+            XposedBridge.log("onetfeat-autoconnect: hook fail " + t);
+        }
     }
 }

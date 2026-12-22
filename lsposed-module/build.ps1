@@ -19,11 +19,12 @@ if (-not (Test-Path $ks)) {
 # compile
 $src = Join-Path $mod 'src\com\mcode\onetfeat\Hook.java'
 $srcDetail = Join-Path $mod 'src\com\mcode\onetfeat\HostDetail.java'
+$srcControl = Join-Path $mod 'src\com\mcode\onetfeat\LinkerOnetControl.java'
 # the module needs the Xposed API jar (de.robv.android.xposed.*) on the classpath.
 # Download api82.jar or provide -XposedApi.
 if (-not $env:XPOSED_API) { throw 'Set XPOSED_API to XposedBridgeApi jar (e.g. api-82.jar)' }
 if (Test-Path (Join-Path $classes 'com')) { Remove-Item -Recurse -Force (Join-Path $classes 'com') }
-& "$Jdk\bin\javac.exe" -encoding UTF-8 -source 8 -target 8 -nowarn -cp "$classes;$env:XPOSED_API;$AndroidJar" -d $classes $src $srcDetail
+& "$Jdk\bin\javac.exe" -encoding UTF-8 -source 8 -target 8 -nowarn -cp "$classes;$env:XPOSED_API;$AndroidJar" -d $classes $src $srcDetail $srcControl
 if ($LASTEXITCODE -ne 0) { exit 1 }
 & "$Jdk\bin\jar.exe" cf (Join-Path $mod 'mod.jar') -C $classes com/mcode
 if ($LASTEXITCODE -ne 0) { exit 1 }
